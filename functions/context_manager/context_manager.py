@@ -710,6 +710,43 @@ def _split_turn_context(
     return shared, own
 
 
+def _accounts_clause(
+    tally: Optional[Tuple[int, int, int]],
+    rivals: List[Any],
+    eliminated: List[Any],
+    unestablished: List[Any],
+    had_hypothesize: bool,
+) -> str:
+    """What the turn's competitions did, for Stats' question-type line.
+
+    `tally` is (forged, survived, won) over the turn
+    (AgenticOrchestrator._tally_accounts): every account sealed and the
+    survivors, the winner among them, with "none established" when some
+    survived and none won. Without one (a competition outside the serial
+    method), the account lists stand in, as before, though they hold three
+    of each at most and the winner nowhere. A plan that carried a
+    hypothesize step from which nothing came says so: a different fact
+    from "the question type suggested one", as a turn can be exploratory
+    and never get the step planned. "" when there is nothing to say.
+    """
+    _n, _live, _won = (tuple(tally or ()) + (0, 0, 0))[:3]
+    _s = "" if _n == 1 else "s"
+    if _n:
+        return f"{_n} account{_s} forged, {_live} survived" + (
+            ", none established" if _live and not _won else ""
+        )
+    if rivals or eliminated:
+        _n = len(rivals) + len(eliminated)
+        return (
+            f"{_n} account{'' if _n == 1 else 's'} forged, "
+            f"{len(rivals)} survived"
+        )
+    if unestablished:
+        _n = len(unestablished)
+        return f"{_n} account{'' if _n == 1 else 's'} forged, none established"
+    return "forge ran, nothing new to test" if had_hypothesize else ""
+
+
 def _cut_census_line(cc: Dict[str, Any]) -> str:
     """
     The turn's 📐 Cut census line, from what LLMOrchestrator._count_cut added
@@ -3588,6 +3625,38 @@ _EXAMPLE_MARK_RE = re.compile(
 _LIST_GLUE_RE = re.compile(r"\s*,?\s*(?:(?:and|or)\s+)?")
 
 
+def _code_words(source: str) -> Optional[Set[str]]:
+    """The words a Python source uses as code: its names, and the words of
+    its string literals other than docstrings ("evidence_quotes_elided" is
+    a metric's key; "rewritten in camelCase" is prose). None when it does
+    not tokenize as Python. Comments are not code either.
+    """
+    import io as _io
+    import tokenize as _tk
+
+    _strings = {_tk.STRING} | (
+        {_tk.FSTRING_MIDDLE} if hasattr(_tk, "FSTRING_MIDDLE") else set()
+    )
+    # A string that opens a logical line is a docstring (or a statement of
+    # its own, which is one in all but name).
+    _opens = {_tk.NEWLINE, _tk.INDENT, _tk.DEDENT, _tk.ENCODING, None}
+    _out: Set[str] = set()
+    _prev: Optional[int] = None
+    try:
+        for _tok in _tk.generate_tokens(_io.StringIO(source).readline):
+            if _tok.type == _tk.NAME:
+                _out.add(_tok.string)
+            elif _tok.type in _strings and not (
+                _tok.type == _tk.STRING and _prev in _opens
+            ):
+                _out.update(re.findall(r"[A-Za-z_]\w*", _tok.string))
+            if _tok.type not in (_tk.COMMENT, _tk.NL):
+                _prev = _tok.type
+    except (_tk.TokenError, SyntaxError, ValueError):
+        return None
+    return _out
+
+
 def _example_literals(text: str) -> Set[str]:
     """The quoted or backticked phrases of a claim that are examples of input.
 
@@ -3879,8 +3948,13 @@ def _named_indexed_spans(
         if token in qualified:
             qid = token
         else:
-            resolved = idx.get_qualified_names_for(token.split(".")[-1], project_id)
-            qid = next(iter(resolved)) if len(resolved) == 1 else ""
+            # A nested class's member written from the class it is in.
+            qid = _qualified_by_suffix(token, qualified)
+            if not qid:
+                resolved = idx.get_qualified_names_for(
+                    token.split(".")[-1], project_id
+                )
+                qid = next(iter(resolved)) if len(resolved) == 1 else ""
         # get_qualified_names_for hands a name it does not know back as
         # itself, so a parameter or a word in backticks came out as a qid.
         if qid and qid in qualified and all(qid != _q for _, _, _q in spans):
@@ -4208,6 +4282,16 @@ def _resolve_symbol_name(sym: str, find_blocks, qualified_for, all_names):
     # ── Step 1: the name as written ──
     if find_blocks(sym):
         return sym
+    # A nested class's member, cited by the class it is in. Before the
+    # bare-name lookup, which hands a dotted name it does not know back as
+    # itself.
+    if "." in sym:
+        try:
+            _end = _qualified_by_suffix(sym, all_names() or ())
+            if _end:
+                return _end
+        except Exception:
+            pass
     _q = qualified_for(sym)
     if _q:
         return sorted(_q)[0]
@@ -4356,13 +4440,61 @@ def _locally_bound_names(code: str) -> Dict[Tuple[str, int], FrozenSet[str]]:
     return _out
 
 
+def _call_targets(func: ast.AST) -> List[ast.AST]:
+    """The names a call through `func` may invoke: its Name and Attribute nodes.
+
+    A call reaches its callee through a name or an attribute, and through
+    either branch of a conditional, or any operand of `or` and `and`,
+    written in its place: `(ForgeFactTriangulation.both_gate if _mode ==
+    "both" else ForgeFactTriangulation.firm_gate)(…)` calls one gate or the
+    other. The call graph read names and attributes only and drew neither
+    edge, and round 27's true "_forge_hypothesis calls both_gate" was
+    killed as false. Anything else called (a subscript, a call's result)
+    names no callee: []. Never raises.
+    """
+    try:
+        if isinstance(func, (ast.Name, ast.Attribute)):
+            return [func]
+        if isinstance(func, ast.IfExp):
+            return _call_targets(func.body) + _call_targets(func.orelse)
+        if isinstance(func, ast.BoolOp):
+            return [_t for _v in func.values for _t in _call_targets(_v)]
+    except Exception:
+        pass
+    return []
+
+
+# The shape of the qualified ids and of the call edges, part of what
+# persisted edges were saved under: "q2" names a member of a nested class by
+# its whole class path ("Outer.Inner.method"), where "Inner.method" stood for
+# every Inner; "q3" draws an edge to each callee a conditional written in the
+# callee's place may call (_call_targets).
+_QID_SCHEME = "q3"
+
+
+def _qualified_by_suffix(name: str, qualified: Iterable[str]) -> str:
+    """The one qualified id a partly qualified name ends, or "".
+
+    A member of a nested class is indexed by its whole class path
+    (ActivationEngine._PPRCache.get), and is cited by the class it is
+    written in (_PPRCache.get): the citation names it when exactly one
+    indexed id ends with it, on a dot. Never a bare name.
+    """
+    if "." not in str(name or ""):
+        return ""
+    _hits = [_q for _q in qualified or () if _q.endswith("." + name)]
+    return _hits[0] if len(_hits) == 1 else ""
+
+
 def qualify_symbol_name(
     name: str, parent_symbol: str, file_path: Optional[str] = None
 ) -> str:
     """
     Unique-within-project identity for a symbol.
 
-    - Class-scoped symbols: 'ClassName.method'
+    - Class-scoped symbols: 'ClassName.method'; in a class nested in a class,
+      the whole path of classes: 'Outer.Inner.method' (parent_symbol is
+      'Outer.Inner'), so two inner classes of one name stay two symbols
     - Module-level functions: 'module.function' (derived from file_path)
     - Fallback: bare name when neither parent nor file_path is available
 
@@ -15688,24 +15820,33 @@ class SignatureExtractor:
         # ── Step 1: one pass for each def's class and the defs inside a def ──
         # The class of a def is the one whose body holds it directly; it was
         # found by walking the whole tree once per def: 51 s for this file
-        # here, and R23's first turn spent 26 s indexing it.
+        # here, and R23's first turn spent 26 s indexing it. It is named by
+        # its whole path of classes: a method of OuterA.Inner had "Inner" for
+        # parent, and so had OuterB.Inner's of the same name, which became
+        # one symbol with both their calls and one of their bodies.
         _defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         _class_of: Dict[int, str] = {}
         _in_def: Set[int] = set()
-        _todo: List[Tuple[ast.AST, bool]] = [(tree, False)]
+        # Each entry: a node, whether a def encloses it, and the path of the
+        # classes around it (the node's own when it is a class).
+        _todo: List[Tuple[ast.AST, bool, str]] = [(tree, False, "")]
         while _todo:
-            _node, _inside = _todo.pop()
+            _node, _inside, _path = _todo.pop()
             for _ch in ast.iter_child_nodes(_node):
+                _ch_path = _path
                 if isinstance(_ch, _defs):
                     if _inside:
                         _in_def.add(id(_ch))
                     elif isinstance(_node, ast.ClassDef) and _ch in _node.body:
-                        _class_of[id(_ch)] = _node.name
+                        _class_of[id(_ch)] = _path
+                    if isinstance(_ch, ast.ClassDef) and not _inside:
+                        _ch_path = f"{_path}.{_ch.name}" if _path else _ch.name
                 _todo.append(
                     (
                         _ch,
                         _inside
                         or isinstance(_ch, (ast.FunctionDef, ast.AsyncFunctionDef)),
+                        _ch_path,
                     )
                 )
 
@@ -15757,7 +15898,8 @@ class SignatureExtractor:
                         line_start=line_start,
                         line_end=line_end,
                         language="python",
-                        parent_symbol="",
+                        # A class in a class is named by the path around it.
+                        parent_symbol=_class_of.get(id(node), ""),
                     )
                 )
 
@@ -15819,7 +15961,8 @@ class SignatureExtractor:
                 self._class_stack.pop()
 
             def _visit_function(self, node):
-                parent_class = self._class_stack[-1] if self._class_stack else ""
+                # The whole path, as the symbol is indexed (Outer.Inner.m).
+                parent_class = ".".join(self._class_stack)
                 caller_qid = qualify_symbol_name(node.name, parent_class)
                 # A def inside a def, directly or through a class defined
                 # there, keeps that def's owner; any other def owns itself.
@@ -15843,16 +15986,16 @@ class SignatureExtractor:
                 self._visit_function(node)
 
             def visit_Call(self, node: ast.Call):
-                # ── Resolve callee bare name ──
-                callee = None
-                if isinstance(node.func, ast.Name):
-                    callee = node.func.id
+                # ── Resolve callee bare names: one, or one per branch of a
+                # conditional written in its place (_call_targets) ──
+                callees: List[str] = []
+                for _f in _call_targets(node.func):
+                    if isinstance(_f, ast.Attribute):
+                        callees.append(_f.attr)
                     # Its own helper, a parameter, a closure's variable: an
                     # edge to whatever symbol shares the name is false.
-                    if self._local_stack and callee in self._local_stack[-1]:
-                        callee = None
-                elif isinstance(node.func, ast.Attribute):
-                    callee = node.func.attr
+                    elif not (self._local_stack and _f.id in self._local_stack[-1]):
+                        callees.append(_f.id)
                 # ── Attribute the call to the def that owns it ──
                 # The owner is the symbol whose body holds the call: the
                 # enclosing def, or for a def inside a def the outer one, as
@@ -15860,8 +16003,8 @@ class SignatureExtractor:
                 # under its own key were read by no symbol: the index
                 # answered "callers: none" for a method called only from a
                 # task body or a visitor helper.
-                if callee and self._owner_stack:
-                    call_map[self._owner_stack[-1]].add(callee)
+                if callees and self._owner_stack:
+                    call_map[self._owner_stack[-1]].update(callees)
                 self.generic_visit(node)
 
         _CallGraphVisitor().visit(tree)
@@ -15906,8 +16049,9 @@ class SignatureExtractor:
         line_to_class: Dict[int, str] = {}
 
         def _visit(node, current_class: str) -> None:
-            """Recursive DFS: current_class is the nearest enclosing class name
-            (or "" at module level). Local functions nested inside a method keep
+            """Recursive DFS: current_class is the path of the enclosing classes
+            ("Outer.Inner", or "" at module level), as _extract_symbols_from_ast
+            names a parent. Local functions nested inside a method keep
             the method's enclosing class — matching the heuristic tree-sitter
             already uses elsewhere in this file."""
             for child in ast_module.iter_child_nodes(node):
@@ -15915,7 +16059,14 @@ class SignatureExtractor:
                     end_lineno = getattr(child, "end_lineno", child.lineno)
                     for lineno in range(child.lineno, end_lineno + 1):
                         line_to_class[lineno] = current_class
-                    _visit(child, child.name)
+                    _visit(
+                        child,
+                        (
+                            f"{current_class}.{child.name}"
+                            if current_class
+                            else child.name
+                        ),
+                    )
                 elif isinstance(
                     child, (ast_module.FunctionDef, ast_module.AsyncFunctionDef)
                 ):
@@ -15987,20 +16138,22 @@ class SignatureExtractor:
             return result[:200]
 
         def _visit(node: ast.AST, class_name: str) -> None:
-            """DFS visitor that carries the current class name."""
+            """DFS visitor that carries the path of the enclosing classes."""
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.ClassDef):
-                    # Harvest the class's own docstring under its bare name, so a
-                    # class carrying intent its methods don't (abstract base,
-                    # field-only dataclass/enum) is not rendered bare in the
-                    # skeleton. Symmetric to the function branch below; first
-                    # definition wins.
+                    _path = f"{class_name}.{child.name}" if class_name else child.name
+                    # Harvest the class's own docstring under its path and its
+                    # bare name, so a class carrying intent its methods don't
+                    # (abstract base, field-only dataclass/enum) is not
+                    # rendered bare in the skeleton. Symmetric to the function
+                    # branch below; first definition wins.
                     cls_ds = ast.get_docstring(child)
                     if cls_ds:
                         cls_first = _first_complete_line(cls_ds)
-                        if cls_first and child.name not in doc_map:
-                            doc_map[child.name] = cls_first
-                    _visit(child, child.name)
+                        for _k in (_path, child.name):
+                            if cls_first and _k not in doc_map:
+                                doc_map[_k] = cls_first
+                    _visit(child, _path)
                 elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     ds = ast.get_docstring(child)
                     if ds:
@@ -17605,6 +17758,7 @@ class StateStore:
         code_hash = self._f._activation.compute_code_state_hash(project_id)
         if not code_hash:
             return 0
+        code_hash = f"{code_hash}:{_QID_SCHEME}"
 
         total_edges = sum(len(edges) for edges in edges_out.values())
 
@@ -17661,6 +17815,8 @@ class StateStore:
         current_code_hash = self._f._activation.compute_code_state_hash(project_id)
         if not current_code_hash:
             return 0  # No active code — nothing to restore
+        # Edges saved before the qids took their present shape are stale.
+        current_code_hash = f"{current_code_hash}:{_QID_SCHEME}"
 
         # ── Read persisted metadata ────────────────────────────────────────────────
         meta_row = await self._db_read(
@@ -23146,7 +23302,9 @@ def _symbol_spans(content: str) -> Tuple[Dict[str, Tuple[int, int]], Set[str]]:
     """Line spans of a block's classes, methods and functions, and its class names.
 
     Keyed "Class", "Class.method" and "function", decorators included in a
-    span. Cached for the block last read. Never raises: ({}, set()).
+    span; a class in a class by its path ("Outer.Inner", "Outer.Inner.m"),
+    as the index names it. The class names are every class's, nested ones
+    included. Cached for the block last read. Never raises: ({}, set()).
     """
     try:
         _key = f"{len(content)}:{hash(content)}"
@@ -23161,13 +23319,18 @@ def _symbol_spans(content: str) -> Tuple[Dict[str, Tuple[int, int]], Set[str]]:
                     int(getattr(_n, "end_lineno", _n.lineno)),
                 )
 
+            def _class(_n: ast.ClassDef, _path: str) -> None:
+                _classes.add(_n.name)
+                _spans[_path] = _span(_n)
+                for _m in _n.body:
+                    if isinstance(_m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _spans[f"{_path}.{_m.name}"] = _span(_m)
+                    elif isinstance(_m, ast.ClassDef):
+                        _class(_m, f"{_path}.{_m.name}")
+
             for _n in ast.parse(content).body:
                 if isinstance(_n, ast.ClassDef):
-                    _classes.add(_n.name)
-                    _spans[_n.name] = _span(_n)
-                    for _m in _n.body:
-                        if isinstance(_m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            _spans[f"{_n.name}.{_m.name}"] = _span(_m)
+                    _class(_n, _n.name)
                 elif isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     _spans[_n.name] = _span(_n)
             _SYMBOL_SPANS_CACHE.clear()
@@ -23212,7 +23375,8 @@ def _symbol_literals(
 
     Keyed as _symbol_spans keys its spans ("Class", "Class.method",
     "function"), each with its first line and its literals as (line, text),
-    whitespace collapsed. A class keeps what is outside its methods; a
+    whitespace collapsed. A class keeps what is outside its methods and the
+    classes nested in it, which are keyed by their path ("Outer.Inner"); a
     nested function belongs to the method it sits in. Docstrings are left
     out, since the program never prints them, and an f-string gives its
     literal pieces. Never raises: {}.
@@ -23252,19 +23416,27 @@ def _symbol_literals(
             ]
 
         _out: Dict[str, Tuple[int, List[Tuple[int, str]]]] = {}
+
+        def _class(_n: ast.ClassDef, _path: str) -> None:
+            _doc = _docstring(_n)
+            _own = [
+                _s
+                for _s in _n.body
+                if not isinstance(
+                    _s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+                and not (_doc is not None and getattr(_s, "value", None) is _doc)
+            ]
+            _out[_path] = (_n.lineno, _literals(_own))
+            for _m in _n.body:
+                if isinstance(_m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _out[f"{_path}.{_m.name}"] = (_m.lineno, _literals([_m]))
+                elif isinstance(_m, ast.ClassDef):
+                    _class(_m, f"{_path}.{_m.name}")
+
         for _n in ast.parse(content).body:
             if isinstance(_n, ast.ClassDef):
-                _doc = _docstring(_n)
-                _own = [
-                    _s
-                    for _s in _n.body
-                    if not isinstance(_s, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and not (_doc is not None and getattr(_s, "value", None) is _doc)
-                ]
-                _out[_n.name] = (_n.lineno, _literals(_own))
-                for _m in _n.body:
-                    if isinstance(_m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        _out[f"{_n.name}.{_m.name}"] = (_m.lineno, _literals([_m]))
+                _class(_n, _n.name)
             elif isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 _out[_n.name] = (_n.lineno, _literals([_n]))
         while len(_SYMBOL_LITERALS_CACHE) >= _SYMBOL_LITERALS_KEEP:
@@ -23428,7 +23600,9 @@ def _call_site_reading(
         _tail = callee.split(".")[-1]
         _parts = callee.split(".")
         _owner = _parts[-2] if len(_parts) >= 2 and _parts[-2] in classes else ""
-        _mine = caller.split(".")[0] if "." in caller else ""
+        # The class the caller is written in, as a receiver names it: the
+        # last of its path ("Outer.Inner.m" is Inner's).
+        _mine = caller.rsplit(".", 1)[0].rsplit(".", 1)[-1] if "." in caller else ""
         _sites: List[Tuple[str, str]] = []
         for _n in ast.walk(ast.parse(_tw.dedent(source))):
             if not isinstance(_n, ast.Call):
@@ -23484,10 +23658,16 @@ _BULLET_QIDS_RE = re.compile(r"\s\[([^\[\]\n]+)\]\s*$")
 
 def _refuted_key(claim: Any) -> str:
     """A claim's statement, as two copies of it compare: round 25's twins
-    differed by the final stop one step's copy carried."""
-    return " ".join(
-        str(getattr(claim, "text", "") or "").casefold().split()
-    ).rstrip(" .;:")
+    differed by the final stop one step's copy carried, and round 26's by
+    the quotes one copy put around each word it listed ("matches 'calls',
+    'call', …" refuted, "matches calls, call, …" confirmed).
+
+    The wording, not the ledger's twin relation (fold_restatements): that
+    one is for the tally, and in round 26 it paired "includes camelCase
+    bare parts" with "includes bare parts containing underscores".
+    """
+    _text = re.sub(r"[`'\"«»“”‘’]", "", str(getattr(claim, "text", "") or ""))
+    return " ".join(_text.casefold().split()).rstrip(" .;:")
 
 
 def _contested_keys(claims: List[Any]) -> Set[str]:
@@ -25869,8 +26049,15 @@ class AgenticEvidenceVerifier:
         project. A capped search says so and proves no absence. A literal
         with holes the claim filled in ('… x{N}') is searched by its fixed
         parts and proves no absence either; a quoted example of what a
-        pattern takes is no term (_example_literals). Printed under the
-        body, numbered with it, cited like its code. Never raises.
+        pattern takes is no term (_example_literals). Nor is a word the
+        claims write bare — not in backticks or quotes — that the subject's
+        body does not hold and the project's code never uses as a name or
+        in a string (AgenticToolBroker.code_vocabulary): round 26's "includes
+        camelCase bare parts" was shown "«camelCase» occurs 0 time(s) in the
+        whole body", and refuted, of a body that keeps them by `[a-z][A-Z]`;
+        "via_uses" for the body's `_via_uses` counted 0 the same way.
+        Printed under the body, numbered with it, cited like its code.
+        Never raises.
         """
         try:
             _neg = re.compile(
@@ -25879,14 +26066,25 @@ class AgenticEvidenceVerifier:
                 re.I,
             )
             _own = {_p for _p in subject.split(".") if _p}
+            _broker = AgenticToolBroker(self._f)
+            _vocab: Optional[Set[str]] = None
+            _words: List[str] = []
             _terms: List[Tuple[str, bool]] = []
             for _tx in texts:
                 _ex = _example_literals(_tx)
-                _cands = re.findall(r"`([^`]{3,80})`", _tx) + _quoted_literals(
+                _marked = re.findall(r"`([^`]{3,80})`", _tx) + _quoted_literals(
                     _tx, 6, 60
                 )
-                _cands += re.findall(r"\b[A-Za-z_]\w*_\w+\b|\b[a-z]+[A-Z]\w+\b", _tx)
-                for _c in _cands:
+                # Bare: outside the backticks, where the claim did not mark
+                # it as code.
+                _ticks = [_m.span() for _m in re.finditer(r"`[^`]*`", _tx)]
+                _cands = [(_c, False) for _c in _marked] + [
+                    (_m.group(0), not any(_a <= _m.start() < _b for _a, _b in _ticks))
+                    for _m in re.finditer(
+                        r"\b[A-Za-z_]\w*_\w+\b|\b[a-z]+[A-Z]\w+\b", _tx
+                    )
+                ]
+                for _c, _bare in _cands:
                     if _c in _ex:
                         continue
                     _c = _c.strip().rstrip("()")
@@ -25895,12 +26093,31 @@ class AgenticEvidenceVerifier:
                     ) else _c
                     if len(_tail) < 4 or _tail in _own or _c in _own:
                         continue
-                    if all(_tail != _x for _x, _ in _terms):
-                        _terms.append((_tail, bool(_neg.search(_tx))))
+                    if any(_tail == _x for _x, _ in _terms):
+                        continue
+                    # A word, not a name: the body does not hold it, and
+                    # no code of the project uses it.
+                    if _bare and not re.search(
+                        r"\b" + re.escape(_tail) + r"\b", whole
+                    ):
+                        if _vocab is None:
+                            try:
+                                _vocab = _broker.code_vocabulary(project_id)
+                            except Exception:
+                                _vocab = set()
+                        if _vocab and _tail not in _vocab:
+                            if _tail not in _words:
+                                _words.append(_tail)
+                            continue
+                    _terms.append((_tail, bool(_neg.search(_tx))))
+            if _words:
+                self._f._log_debug(
+                    f"🤖 Evidence: not searched in {subject} — written bare, "
+                    f"used by no code of the project: " + ", ".join(_words[:6])
+                )
             if not _terms:
                 return ""
             _lines_n = whole.count("\n") + 1
-            _broker = AgenticToolBroker(self._f)
             _out: List[str] = []
             for _term, _denies in _terms[:4]:
                 _ident = bool(re.fullmatch(r"\w+", _term))
@@ -28810,8 +29027,14 @@ class AgenticTestabilityClassifier:
                 for t in node.targets:
                     if isinstance(t, ast.Name):
                         defined.add(t.id)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                called.add(node.func.id)
+            elif isinstance(node, ast.Call):
+                # Either branch of a conditional written in the callee's
+                # place may be the one called (_call_targets).
+                called |= {
+                    _f.id
+                    for _f in _call_targets(node.func)
+                    if isinstance(_f, ast.Name)
+                }
         builtins = (
             set(dir(__builtins__))
             if isinstance(__builtins__, dict)
@@ -28907,6 +29130,99 @@ def _drop_self_imports(tests: str, defined: Set[str]) -> Tuple[str, int]:
         return _FROM_IMPORT_LINE_RE.sub(_sub, tests or ""), _count
     except Exception:
         return tests, 0
+
+
+def _drop_redefinitions(tests: str, defined: Set[str]) -> Tuple[str, List[str]]:
+    """Take out the tests' own top-level copies of what the harness defines.
+
+    The symbol under test and the project code it needs stand above the
+    tests, so a def or class of the same name written in the tests replaces
+    it, and the run tests the copy. Round 27's tests of firm_gate wrote
+    firm_gate again, beside a HypothesisForge whose _forge_verdict was, in
+    their own words, a shorter version of the real one. Test functions stay,
+    and so do assignments: a value a test sets is a choice it makes. Returns
+    the tests and the names taken out. Never raises: the tests unchanged
+    when they do not parse.
+    """
+    try:
+        _tree = ast.parse(tests or "")
+        _lines = (tests or "").split("\n")
+        _spans: List[Tuple[int, int]] = []
+        _gone: List[str] = []
+        for _n in _tree.body:
+            if (
+                isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and _n.name in defined
+                and not _n.name.lower().startswith("test")
+            ):
+                _spans.append(
+                    (
+                        min([_n.lineno] + [_d.lineno for _d in _n.decorator_list]),
+                        _n.end_lineno or _n.lineno,
+                    )
+                )
+                _gone.append(_n.name)
+        for _a, _z in reversed(_spans):
+            del _lines[_a - 1 : _z]
+        return "\n".join(_lines), _gone
+    except Exception:
+        return tests, []
+
+
+def _drop_unused_imports(tests: str, used: Set[str]) -> Tuple[str, List[str]]:
+    """Take out the tests' imports that bind nothing the harness uses.
+
+    The sandbox's tripwire reads the whole harness (AgenticSandboxRunner).
+    Round 27's twelve tests of _claim_terms carried `import sys` from the
+    function they copied, used it nowhere, and were rejected unrun, every
+    one; run without that line, three of them failed, and nobody was told.
+    An import that binds nothing the tests or `used` (the names the rest of
+    the harness uses: the code under test reads the tests' imports too) can
+    only stop a harness, by the tripwire or a module the sandbox lacks. One
+    below the top level becomes `pass`, which keeps its block valid; one
+    sharing its line with another statement, a star import and `from
+    __future__` are left as written. Returns the tests and the modules
+    taken out. Never raises: the tests unchanged when they do not parse.
+    """
+    try:
+        _tree = ast.parse(tests or "")
+        _used = set(used) | {
+            _n.id for _n in ast.walk(_tree) if isinstance(_n, ast.Name)
+        }
+        _top = {id(_n) for _n in _tree.body}
+        _lines = (tests or "").split("\n")
+        _edits: List[Tuple[int, int, str]] = []
+        _gone: List[str] = []
+        for _n in ast.walk(_tree):
+            if not isinstance(_n, (ast.Import, ast.ImportFrom)) or (
+                isinstance(_n, ast.ImportFrom) and _n.module == "__future__"
+            ):
+                continue
+            _bound = [
+                _al.asname
+                or (_al.name.split(".")[0] if isinstance(_n, ast.Import) else _al.name)
+                for _al in _n.names
+            ]
+            if "*" in _bound or any(_b in _used for _b in _bound):
+                continue
+            _a, _z = _n.lineno, _n.end_lineno or _n.lineno
+            # The AST counts columns in UTF-8 bytes.
+            _first, _last = _lines[_a - 1].encode(), _lines[_z - 1].encode()
+            _before = _first[: _n.col_offset].decode("utf-8", "ignore")
+            _after = _last[_n.end_col_offset or 0 :].decode("utf-8", "ignore").strip()
+            if _before.strip() or (_after and not _after.startswith("#")):
+                continue
+            _edits.append((_a, _z, "" if id(_n) in _top else _before + "pass"))
+            _gone += (
+                [_n.module or ""]
+                if isinstance(_n, ast.ImportFrom)
+                else [_al.name for _al in _n.names]
+            )
+        for _a, _z, _with in sorted(_edits, reverse=True):
+            _lines[_a - 1 : _z] = [_with] if _with else []
+        return "\n".join(_lines), _gone
+    except Exception:
+        return tests, []
 
 
 class AgenticSandboxRunner:
@@ -29184,6 +29500,8 @@ if __name__ == "__main__":
         "already defined in this same file: call them by name and never "
         "import them — `from <symbol> import ...` fails, there is no such "
         "module.\n"
+        "- Do not write a copy of the symbol under test: the real one is "
+        "already defined, and a copy is left out before the run.\n"
         "- Only use these modules (already imported): asyncio, json, math, "
         "re, time, hashlib, itertools, functools, collections, enum.\n"
         "- No file, network, os, sys or subprocess access. No prints.\n"
@@ -29524,7 +29842,9 @@ if __name__ == "__main__":
                 f"verification"
             )
 
-        body_hash = hashlib.md5(body.encode()).hexdigest()
+        body_hash = hashlib.md5(
+            f"{self._HARNESS_SCHEME}\x00{body}".encode()
+        ).hexdigest()
         cached = await self._cache_get(project_id, qid)
 
         # -- unchanged body with a stored result: reuse outright ----------
@@ -29572,13 +29892,21 @@ if __name__ == "__main__":
                 return f"- {qid}: harness generation failed — no dynamic evidence"
 
         callee_src = self._resolve_callee_bodies(body, qid, project_id)
-        type_src, _type_names = self._resolve_type_dependencies(
-            [body, callee_src], qid, project_id
+        type_src, _type_names, _cuts = self._project_code_block(
+            [body, callee_src], qid, project_id, reach=[tests]
         )
         if _type_names:
             self._f._log_debug(
                 f"🤖 verify_dynamic {qid}: harness carries the module "
-                f"class(es) it names — {', '.join(_type_names)}"
+                f"class(es) it names, cut to what the code reaches — "
+                + ", ".join(
+                    (
+                        f"{_n} ({_cuts[_n][0]} of {_cuts[_n][1]} methods)"
+                        if _cuts.get(_n, (0, 0))[1]
+                        else _n
+                    )
+                    for _n in _type_names
+                )
             )
         harness = self._compose(body, tests, callee_src, type_src)
         result = await self._runner.run(harness)
@@ -29654,6 +29982,10 @@ if __name__ == "__main__":
                 body, verdict, reasons, aligned_prefix, retry_hint=_hint
             )
             if _tests2:
+                # Cut again for what the new tests reach.
+                type_src, _, _ = self._project_code_block(
+                    [body, callee_src], qid, project_id, reach=[_tests2]
+                )
                 _harness2 = self._compose(body, _tests2, callee_src, type_src)
                 _result2 = await self._runner.run(_harness2)
                 _reason2 = self._suspect_reason_of(_result2)
@@ -29814,6 +30146,12 @@ if __name__ == "__main__":
 
         return "\n\n".join(_tw.dedent(p).strip() for p in parts)
 
+    # What a stored result was composed under (_verify_target's cache key).
+    # "h2" carries the classes cut down to what the code reaches, with their
+    # constants and imports, and leaves the tests' own copies out: a result
+    # composed before is not reused, and its stored tests run again.
+    _HARNESS_SCHEME = "h2"
+
     # Module-level classes a harness may carry for the symbol under test.
     _TYPE_DEPS_MAX = 6
 
@@ -29825,12 +30163,24 @@ if __name__ == "__main__":
         `@dataclass(frozen=True)` from TriangulationRuling. "" when the
         name is not a top-level class of a live block.
         """
+        return self._module_class_at(name, project_id)[0]
+
+    def _module_class_at(
+        self, name: str, project_id: str
+    ) -> Tuple[str, Tuple[int, int]]:
+        """_module_class_source, with where the class starts: (block, line).
+
+        The block is its rank among the live blocks, so the classes of one
+        file sort as the file defines them. ("", (0, 0)) when the name is
+        not a top-level class of a live block.
+        """
         try:
             _si = self._f._symbol_index
             _meta = _si.get_symbol_meta(name, project_id) or {}
             if _meta.get("kind") != "class" or _meta.get("parent_symbol"):
-                return ""
+                return "", (0, 0)
             _blocks = self._f._conversation_state_manager.get(project_id).active_blocks
+            _rank = {_b: _i for _i, _b in enumerate(_blocks)}
             _cache = self._class_source_cache
             for _bid in _si.find_blocks(name, project_id) or ():
                 _block = _blocks.get(_bid)
@@ -29855,10 +30205,13 @@ if __name__ == "__main__":
                 _span = _cache[_key].get(name)
                 if _span:
                     _lines = _content.split("\n")
-                    return "\n".join(_lines[_span[0] - 1 : _span[1]])
-            return ""
+                    return (
+                        "\n".join(_lines[_span[0] - 1 : _span[1]]),
+                        (_rank.get(_bid, 0), _span[0]),
+                    )
+            return "", (0, 0)
         except Exception:
-            return ""
+            return "", (0, 0)
 
     def _resolve_type_dependencies(
         self,
@@ -29866,74 +30219,113 @@ if __name__ == "__main__":
         self_qid: str,
         project_id: str,
         exclude: Iterable[str] = (),
+        reach: Iterable[str] = (),
+        cuts: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> Tuple[str, List[str]]:
         """
         The module-level classes the symbol under test names without
-        calling, in the order they must be defined.
+        calling, cut down to what the code reaches, in file order.
 
         _resolve_callee_bodies follows calls, and a class is often named
         another way: `EvidenceScope.PROPOSITION` as a dict key in a class
         body, an `isinstance` test, a NamedTuple annotation. Round 7 and
         round 8 both ran EvidenceTriangulation without its enums, failed
         with NameError and regenerated the harness, 50–100 s for no
-        evidence. Followed through the classes it brings in (their fields
-        name more), each written before what uses it, at most
-        _TYPE_DEPS_MAX. Returns their sources joined and their names, in
-        that order. `exclude` names classes the harness already carries,
-        such as a class under test cut down to what its tests reach
-        (_reduced_class), which would otherwise come back whole. Never
+        evidence. Each class comes cut down to what the sources, `reach`
+        (the tests) and the classes carried before it reach
+        (_reduced_class), and what the cut names is followed in turn,
+        breadth first, at most _TYPE_DEPS_MAX: the classes the sources name
+        come first. Carried whole and followed depth first, firm_gate's one
+        class, HypothesisForge (190 KB), filled the six places with the
+        classes its other methods name and was itself left out, in rounds
+        16, 26 and 27. Written in the order the file defines them, which
+        is an order that runs. Returns their sources joined and their
+        names; `cuts`, when given, gets (methods kept, methods written) per
+        class. `exclude` names classes the harness already carries, such
+        as a class under test cut down to what its tests reach. Never
         raises: ("", []) on failure.
         """
         try:
             import textwrap as _tw
 
-            def _refs(_src: str) -> List[str]:
+            def _tree(_src: str) -> Optional[ast.Module]:
                 try:
-                    _tree = ast.parse(_tw.dedent(_src))
+                    return ast.parse(_tw.dedent(_src or ""))
                 except SyntaxError:
+                    return None
+
+            def _refs(_t: Optional[ast.Module]) -> List[str]:
+                if _t is None:
                     return []
                 _own = {
                     _n.name
-                    for _n in ast.walk(_tree)
+                    for _n in ast.walk(_t)
                     if isinstance(
                         _n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
                     )
                 }
-                _out: List[str] = []
-                for _n in ast.walk(_tree):
-                    if (
-                        isinstance(_n, ast.Name)
-                        and _n.id not in _own
-                        and _n.id not in _out
-                    ):
-                        _out.append(_n.id)
-                return _out
+                return list(
+                    dict.fromkeys(
+                        _n.id
+                        for _n in ast.walk(_t)
+                        if isinstance(_n, ast.Name) and _n.id not in _own
+                    )
+                )
 
+            def _attrs(_t: Optional[ast.Module]) -> Set[str]:
+                if _t is None:
+                    return set()
+                return {_n.attr for _n in ast.walk(_t) if isinstance(_n, ast.Attribute)}
+
+            def _methods(_t: Optional[ast.Module]) -> int:
+                _c = next(
+                    (
+                        _n
+                        for _n in getattr(_t, "body", [])
+                        if isinstance(_n, ast.ClassDef)
+                    ),
+                    None,
+                )
+                return sum(
+                    1
+                    for _n in (_c.body if _c else [])
+                    if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+
+            _trees = [_tree(_s) for _s in sources]
+            _reached: Set[str] = set()
+            for _t in _trees + [_tree(_s) for _s in reach]:
+                _reached |= _attrs(_t)
             _seen = {self_qid.split(".")[-1]} | set(exclude)
-            _ordered: List[str] = []
-            _names: List[str] = []
-
-            def _visit(_name: str, _depth: int) -> None:
-                if (
-                    _name in _seen
-                    or _depth > 3
-                    or len(_ordered) >= self._TYPE_DEPS_MAX
-                ):
-                    return
+            _queue: List[Tuple[str, int]] = [
+                (_r, 0) for _t in _trees for _r in _refs(_t)
+            ]
+            _whole: Dict[str, Tuple[str, Tuple[int, int]]] = {}
+            while _queue and len(_whole) < self._TYPE_DEPS_MAX:
+                _name, _depth = _queue.pop(0)
+                if _name in _seen:
+                    continue
                 _seen.add(_name)
-                _src = self._module_class_source(_name, project_id)
+                _src, _at = self._module_class_at(_name, project_id)
                 if not _src:
-                    return
-                for _r in _refs(_src):
-                    _visit(_r, _depth + 1)
-                if len(_ordered) < self._TYPE_DEPS_MAX:
-                    _ordered.append(_src)
-                    _names.append(_name)
-
-            for _source in sources:
-                for _r in _refs(_source):
-                    _visit(_r, 0)
-            return "\n\n".join(_tw.dedent(_s).strip() for _s in _ordered), _names
+                    continue
+                _whole[_name] = (_src, _at)
+                _cut = _tree(self._reduced_class(_src, _reached))
+                _reached |= _attrs(_cut)
+                if _depth < 3:
+                    _queue.extend((_r, _depth + 1) for _r in _refs(_cut))
+            # Cut once more, with what the classes carried after each reach.
+            _names = sorted(_whole, key=lambda _k: _whole[_k][1])
+            _parts: List[str] = []
+            for _k in _names:
+                _cut_src = self._reduced_class(_whole[_k][0], _reached)
+                _parts.append(_tw.dedent(_cut_src).strip())
+                if cuts is not None:
+                    cuts[_k] = (
+                        _methods(_tree(_cut_src)),
+                        _methods(_tree(_whole[_k][0])),
+                    )
+            return "\n\n".join(_parts), _names
         except Exception:
             return "", []
 
@@ -30008,6 +30400,155 @@ if __name__ == "__main__":
             )
         except Exception:
             return "", []
+
+    def _module_import_lines(
+        self, sources: List[str], project_id: str
+    ) -> Tuple[str, List[str]]:
+        """The module's own imports for the names the carried code uses.
+
+        The scaffold imports the standard library only, and a class carried
+        as written keeps its bases: ten of this project's classes are
+        pydantic models, and `class Edge(BaseModel)` stopped firm_gate's
+        harness with NameError in rounds 16, 26 and 27, the regenerated one
+        too, as the class came from the composer. Each name the code uses
+        that a top-level import of a live block binds (a try's body
+        included), and the scaffold does not, gets its import back, one
+        statement a line. Outside the standard library the line sits in a
+        try, so a module the sandbox cannot load leaves the name undefined,
+        as before, instead of stopping the harness. A line the sandbox's
+        tripwire would reject (`import os`, pathlib) stays out. Returns the
+        lines and the names they bind. Never raises: ("", []) on failure.
+        """
+        try:
+            import textwrap as _tw
+
+            _blocks = self._f._conversation_state_manager.get(project_id).active_blocks
+            _live = [
+                (_bid, getattr(_b, "content", "") or "")
+                for _bid, _b in _blocks.items()
+                if not getattr(_b, "obsolete", False)
+            ]
+            _key = tuple((_bid, len(_c), hash(_c)) for _bid, _c in _live)
+            _cached = getattr(self, "_import_map_cache", None)
+            if not _cached or _cached[0] != _key:
+                # name -> (statement's place, its head, the alias as written)
+                _map: Dict[str, Tuple[int, str, str]] = {}
+                _at = 0
+                for _bid, _content in _live:
+                    try:
+                        _tree = ast.parse(_content)
+                    except SyntaxError:
+                        continue
+                    for _top in _tree.body:
+                        for _n in _top.body if isinstance(_top, ast.Try) else [_top]:
+                            if isinstance(_n, ast.ImportFrom):
+                                if _n.level or _n.module in (None, "__future__"):
+                                    continue
+                                _head = f"from {_n.module} import"
+                            elif isinstance(_n, ast.Import):
+                                _head = ""
+                            else:
+                                continue
+                            _at += 1
+                            for _a in _n.names:
+                                if _a.name == "*":
+                                    continue
+                                _as = f" as {_a.asname}" if _a.asname else ""
+                                _map.setdefault(
+                                    (_a.asname or _a.name).split(".")[0],
+                                    (_at, _head, _a.name + _as),
+                                )
+                _cached = (_key, _map)
+                self._import_map_cache = _cached
+            _map = _cached[1]
+            _have = set(_top_level_names(self._SCAFFOLD_HEAD))
+            for _n in ast.parse(self._SCAFFOLD_HEAD).body:
+                if isinstance(_n, (ast.Import, ast.ImportFrom)):
+                    _have |= {(_a.asname or _a.name).split(".")[0] for _a in _n.names}
+            _used: Dict[str, None] = {}
+            for _s in sources:
+                _src = _tw.dedent(_s or "")
+                try:
+                    _t = ast.parse(_src)
+                except SyntaxError:
+                    continue
+                _have |= _top_level_names(_src)
+                _used.update(
+                    (_n.id, None) for _n in ast.walk(_t) if isinstance(_n, ast.Name)
+                )
+            # One line per statement: "from M import a, b", or "import M".
+            _stmts: Dict[Tuple[int, str], List[Tuple[str, str]]] = {}
+            for _u in _used:
+                if _u not in _have and _u in _map:
+                    _at, _head, _text = _map[_u]
+                    _stmts.setdefault((_at, _head), []).append((_u, _text))
+            _deny = AgenticSandboxRunner._DENYLIST
+            _out: List[str] = []
+            _names: List[str] = []
+            for (_at, _head), _pairs in sorted(_stmts.items()):
+                _lines = (
+                    [(f"{_head} {', '.join(_x for _, _x in _pairs)}", _pairs)]
+                    if _head
+                    else [(f"import {_x}", [(_u, _x)]) for _u, _x in _pairs]
+                )
+                for _line, _bound in _lines:
+                    if any(_k in _line.lower() for _k in _deny):
+                        continue
+                    _out.append(
+                        _line
+                        if _line.split()[1].split(".")[0] in _STDLIB_MODULES
+                        else f"try:\n    {_line}\nexcept Exception:\n    pass"
+                    )
+                    _names += [_u for _u, _ in _bound]
+            return "\n".join(_out), _names
+        except Exception:
+            return "", []
+
+    def _project_code_block(
+        self,
+        sources: List[str],
+        self_qid: str,
+        project_id: str,
+        reach: Iterable[str] = (),
+        exclude: Iterable[str] = (),
+    ) -> Tuple[str, List[str], Dict[str, Tuple[int, int]]]:
+        """The project code a harness carries ahead of the code it runs.
+
+        The classes the sources name, cut down to what the sources and
+        `reach` (the tests) reach (_resolve_type_dependencies), the
+        module-level constants all of it names (_module_constant_sources),
+        and the module's imports for the names it uses
+        (_module_import_lines): imports, then constants, then classes. One
+        owner for both harnesses that carry project code, the dynamic
+        verifier's (_verify_target) and the shown tests' (run_shown_tests);
+        the first carried no constants, and the class HypothesisForge cut
+        down for firm_gate names one. Returns the block, the classes' names
+        and, per class, (methods kept, methods written). Never raises:
+        ("", [], {}) on failure.
+        """
+        try:
+            _cuts: Dict[str, Tuple[int, int]] = {}
+            _types, _names = self._resolve_type_dependencies(
+                list(sources),
+                self_qid,
+                project_id,
+                exclude=exclude,
+                reach=reach,
+                cuts=_cuts,
+            )
+            _consts, _ = self._module_constant_sources(
+                list(sources) + [_types], project_id
+            )
+            _imports, _ = self._module_import_lines(
+                list(sources) + [_consts, _types], project_id
+            )
+            return (
+                "\n\n".join(_x for _x in (_imports, _consts, _types) if _x),
+                _names,
+                _cuts,
+            )
+        except Exception:
+            return "", [], {}
 
     # unittest suites are what a model writes when asked for tests, and
     # pytest classes (a plain class named Test…) next: round 12's two
@@ -30087,12 +30628,15 @@ _lift_test_cases()
 
         Every class-level statement that is not a method stays (fields,
         constants, an enum's members, the docstring), and so does every
-        dunder, which construction and comparison call without naming them.
-        Of the other methods: those in `wanted`, and every method they reach
-        through self., cls. or the class's own name. A class of thousands of
-        lines then runs a test of one method with the callees and constants
-        that method needs, not with all of those the class names. The
-        source unchanged when it does not parse.
+        dunder, which construction and comparison call without naming them,
+        and every method under a decorator other than staticmethod,
+        classmethod, property or abstractmethod, which a framework calls
+        the same way (a pydantic validator). Of the other methods: those in
+        `wanted`, and every method they reach through self., cls. or the
+        class's own name. A class of thousands of lines then runs a test of
+        one method with the callees and constants that method needs, not
+        with all of those the class names. The source unchanged when it
+        does not parse.
         """
         import textwrap as _tw
 
@@ -30106,11 +30650,25 @@ _lift_test_cases()
             for _n in _cls.body
             if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
+        _plain = {"staticmethod", "classmethod", "property", "abstractmethod"}
+        _plain |= {"setter", "getter", "deleter"}
+
+        def _hooked(_f: ast.AST) -> bool:
+            return any(
+                ast.unparse(_d.func if isinstance(_d, ast.Call) else _d).rsplit(
+                    ".", 1
+                )[-1]
+                not in _plain
+                for _d in getattr(_f, "decorator_list", [])
+            )
+
         _keep: Set[str] = set()
         _todo = [
             _m
             for _m in _defs
-            if _m in wanted or (_m.startswith("__") and _m.endswith("__"))
+            if _m in wanted
+            or (_m.startswith("__") and _m.endswith("__"))
+            or _hooked(_defs[_m])
         ]
         while _todo:
             _m = _todo.pop()
@@ -30273,14 +30831,12 @@ _lift_test_cases()
                 )
                 if _c
             )
-            _types, _ = self._resolve_type_dependencies(
+            _project, _, _ = self._project_code_block(
                 _bodies + [_callees],
                 _owners[0],
                 project_id,
+                reach=[_tests],
                 exclude=[_c for _c, _ in _classes],
-            )
-            _consts, _ = self._module_constant_sources(
-                _bodies + [_callees, _types], project_id
             )
             import textwrap as _tw
 
@@ -30291,7 +30847,7 @@ _lift_test_cases()
                 "\n\n".join(_tw.dedent(_b).strip() for _b in _bodies),
                 _tests + self._UNITTEST_ADAPTER,
                 _callees,
-                "\n\n".join(_x for _x in (_consts, _types) if _x),
+                _project,
             )
             _r = await self._runner.run(_harness)
             # _compose records the names it composes; a run that executed
@@ -30338,14 +30894,37 @@ _lift_test_cases()
             else ""
         )
         _body = _tw.dedent(body).strip()
-        tests, _dropped = _drop_self_imports(
-            tests, _top_level_names(dep_block) | _top_level_names(_body)
-        )
+        _defined = _top_level_names(dep_block) | _top_level_names(_body)
+        tests, _dropped = _drop_self_imports(tests, _defined)
         if _dropped:
             self._f._log_debug(
                 f"🤖 verify_dynamic: {_dropped} import line(s) of names the "
                 f"harness itself defines turned into pass"
             )
+        tests, _copies = _drop_redefinitions(tests, _defined)
+        if _copies:
+            self._f._log_debug(
+                f"🤖 verify_dynamic: the tests' own copy of "
+                f"{', '.join(_copies)} left out — they run against the "
+                f"definition the harness carries"
+            )
+        try:
+            _elsewhere: Optional[Set[str]] = {
+                _n.id
+                for _s in (dep_block, _body)
+                for _n in ast.walk(ast.parse(_s))
+                if isinstance(_n, ast.Name)
+            }
+        except Exception:
+            # What the rest of the harness uses is unknown: every import stays.
+            _elsewhere = None
+        if _elsewhere is not None:
+            tests, _unused = _drop_unused_imports(tests, _elsewhere)
+            if _unused:
+                self._f._log_debug(
+                    f"🤖 verify_dynamic: import(s) of {', '.join(_unused)} "
+                    f"nothing in the harness uses left out"
+                )
         harness = (
             self._SCAFFOLD_HEAD
             + dep_block
@@ -34255,9 +34834,30 @@ class AgenticToolBroker:
             _const = self._module_constant(qid, project_id)
             if _const:
                 return _const
-            return self._relocated(
-                qid, project_id, focus=focus, sources=sources
-            ) or (f"[EXPAND: no live block holds '{qid}']")
+            # "Inner.method" when OuterA.Inner and OuterB.Inner both have one.
+            _many = (
+                sorted(
+                    _q
+                    for _q in self._f._symbol_index.get_all_qualified_names(
+                        project_id
+                    )
+                    or ()
+                    if _q.endswith("." + qid)
+                )
+                if "." in qid
+                else []
+            )
+            return (
+                self._relocated(qid, project_id, focus=focus, sources=sources)
+                or (
+                    f"[EXPAND: '{qid}' names {len(_many)} symbols: "
+                    + ", ".join(_many[:6])
+                    + " — ask for one of them by its whole name]"
+                    if len(_many) > 1
+                    else ""
+                )
+                or f"[EXPAND: no live block holds '{qid}']"
+            )
         body = CodeBlockManager.extract_symbol_body(block, qid)
         if not body:
             return f"[EXPAND: body of '{qid}' not extractable]"
@@ -34547,6 +35147,42 @@ class AgenticToolBroker:
         if not hits:
             return f"[GREP: no matches for {pattern!r}]"
         return f"### GREP {pattern!r} ({len(hits)} line(s), capped)\n" + "\n".join(hits)
+
+    def code_vocabulary(self, project_id: str) -> Set[str]:
+        """The words the project's live blocks use as code (_code_words).
+
+        A block that is not Python, or does not tokenize as it, gives every
+        word it holds: there any word may be code, and nothing is left out
+        on its account. Kept on the filter per block, keyed by the block
+        and its text, so a turn's many lookups read each block once.
+        Never raises: empty on any failure.
+        """
+        try:
+            _state = self._f._conversation_state_manager.get(project_id)
+            _was = getattr(self._f, "_code_vocab_cache", None)
+            _was = _was if isinstance(_was, dict) else {}
+            _now: Dict[Tuple[int, int, int], Set[str]] = {}
+            _all: Set[str] = set()
+            for _blk in _state.active_blocks.values():
+                _src = getattr(_blk, "content", "") or ""
+                if getattr(_blk, "obsolete", False) or not _src:
+                    continue
+                _key = (id(_blk), len(_src), hash(_src))
+                _words = _was.get(_key)
+                if _words is None:
+                    _path = str(getattr(_blk, "file_path", "") or "")
+                    _py = not _path or _path.endswith((".py", ".pyi")) or (
+                        "." not in _path.rsplit("/", 1)[-1]
+                    )
+                    _words = (_code_words(_src) if _py else None) or set(
+                        re.findall(r"[A-Za-z_]\w*", _src)
+                    )
+                _now[_key] = _words
+                _all |= _words
+            self._f._code_vocab_cache = _now
+            return _all
+        except Exception:
+            return set()
 
     def _writers(self, name: str, project_id: str) -> str:
         """Assignment-site scan: WHO WRITES this variable/attribute.
@@ -39189,6 +39825,31 @@ class AgenticOrchestrator:
             except Exception:
                 pass
 
+    def _tally_accounts(self, dossiers: List[Any], winner: Any) -> None:
+        """Add one competition to the turn's Stats clause: (forged, survived, won).
+
+        Counted once the judge is done, so a rival it dropped by the null bar
+        is not counted as surviving. The account lists beside it hold three
+        of each at most and the winner nowhere, and the clause was counted
+        from them: round 27 read "1 account forged, 0 survived" for three
+        accounts two of which survived, and for two with a winner. Summed
+        over the turn's competitions. Never raises.
+        """
+        try:
+            _n, _live, _won = getattr(self._f, "_serial_account_tally", None) or (
+                0,
+                0,
+                0,
+            )
+            self._f._serial_account_tally = (
+                _n + len(dossiers),
+                _live
+                + sum(1 for _d in dossiers if getattr(_d, "status", "") == "plausible"),
+                _won + (1 if winner is not None else 0),
+            )
+        except Exception:
+            pass
+
     async def _maybe_compete_hypothesize_inner(
         self,
         step: AgenticStep,
@@ -39353,6 +40014,7 @@ class AgenticOrchestrator:
                     _dossiers, _winner, project_id
                 )
                 self._f._hypothesis_forge._record_rivals(_dossiers, _winner)
+                self._tally_accounts(_dossiers, _winner)
                 # The record is rendered NOW, while the dossiers are
                 # in hand, and stashed for the outlet to append to
                 # the final answer. Pipeline→user channel: it never
@@ -39425,6 +40087,7 @@ class AgenticOrchestrator:
                 # the sealed dossiers (empty pool + failed
                 # generation reports zero sealed, same shape).
                 self._f._hypothesis_forge._record_rivals(_dossiers, None)
+                self._tally_accounts(_dossiers, None)
                 _causes = "; ".join(
                     f"'{d.hypothesis[:40]}' " f"({d.cause_of_death or 'died'})"
                     for d in _dossiers[:4]
@@ -42646,28 +43309,15 @@ class AgenticOrchestrator:
                     _qt = str(_cov.get("question_type", "") or "").strip()
                     if _qt and _qt != "unknown":
                         _eff = []
-                        _riv = getattr(self._f, "_serial_rival_accounts", None) or []
-                        _eli = (
-                            getattr(self._f, "_serial_eliminated_accounts", None) or []
+                        _acc = _accounts_clause(
+                            getattr(self._f, "_serial_account_tally", None),
+                            getattr(self._f, "_serial_rival_accounts", None) or [],
+                            getattr(self._f, "_serial_eliminated_accounts", None) or [],
+                            getattr(self._f, "_serial_unestablished", None) or [],
+                            bool(_cov.get("had_hypothesize")),
                         )
-                        if _riv or _eli:
-                            _n_acc = len(_eli) + len(_riv)
-                            _eff.append(
-                                f"{_n_acc} account{'' if _n_acc == 1 else 's'} "
-                                f"forged, {len(_riv)} survived"
-                            )
-                        elif getattr(self._f, "_serial_unestablished", None):
-                            _n_un = len(self._f._serial_unestablished)
-                            _eff.append(
-                                f"{_n_un} account{'' if _n_un == 1 else 's'} "
-                                f"forged, none established"
-                            )
-                        elif _cov.get("had_hypothesize"):
-                            # The plan CARRIED a hypothesize step and nothing
-                            # came out of it — a different fact from "the
-                            # question type suggested one", since a turn can
-                            # be exploratory and never get the step planned.
-                            _eff.append("forge ran, nothing new to test")
+                        if _acc:
+                            _eff.append(_acc)
                         _axes.append(
                             f"[Question type: {_qt}"
                             + (" · " + ", ".join(_eff) if _eff else "")
@@ -50740,7 +51390,8 @@ class CodeBlockManager:
 
             def _visit_function(self, node):
                 caller_name = node.name
-                parent_class = self._class_stack[-1] if self._class_stack else ""
+                # The whole path, as the symbol is indexed (Outer.Inner.m).
+                parent_class = ".".join(self._class_stack)
                 caller_qid = qualify_symbol_name(caller_name, parent_class)
 
                 # ── Pre-scan this function's body for locally assigned vars ──
@@ -50779,20 +51430,22 @@ class CodeBlockManager:
                         -1
                     ]
                     if caller_name in all_names:
-                        callee_name = None
-                        if isinstance(node.func, ast.Name):
-                            callee_name = node.func.id
-                            if callee_name in _here:
-                                callee_name = None
-                        elif isinstance(node.func, ast.Attribute):
-                            callee_name = node.func.attr
-
-                        if callee_name in all_names and callee_name != caller_name:
-                            args_are_local_vars = any(
-                                isinstance(arg, ast.Name) and arg.id in assigned_vars
-                                for arg in node.args
-                            )
-                            if args_are_local_vars or node.args:
+                        # One callee, or one per branch of a conditional.
+                        _callees = [
+                            _f.attr if isinstance(_f, ast.Attribute) else _f.id
+                            for _f in _call_targets(node.func)
+                            if isinstance(_f, ast.Attribute) or _f.id not in _here
+                        ]
+                        args_are_local_vars = any(
+                            isinstance(arg, ast.Name) and arg.id in assigned_vars
+                            for arg in node.args
+                        )
+                        for callee_name in _callees:
+                            if (
+                                callee_name in all_names
+                                and callee_name != caller_name
+                                and (args_are_local_vars or node.args)
+                            ):
                                 edges.append(
                                     Edge(
                                         src=caller_qid,
@@ -53082,7 +53735,9 @@ class MetacognitiveReasoningEngine:
                 if " " in item:
                     owner = "(name shared by several classes)"
                 else:
-                    owner = name.split(".")[0] if "." in name else "(module level)"
+                    owner = (
+                        name.rsplit(".", 1)[0] if "." in name else "(module level)"
+                    )
                 by_class.setdefault(owner, []).append(item)
             lines = [f"{head} ({len(items)}):"]
             for owner in sorted(by_class):
@@ -79151,6 +79806,7 @@ class Filter:
             self._serial_contradicted = ""
             self._serial_winner_corroboration = None
             self._serial_eliminated_accounts = []
+            self._serial_account_tally = (0, 0, 0)
             self._serial_unestablished = []
             self._conclusion_no_cause_lead = ""
             _lf = getattr(self, "_llm_failures_this_turn", None) or {}
