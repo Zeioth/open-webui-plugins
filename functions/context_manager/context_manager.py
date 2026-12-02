@@ -26372,7 +26372,7 @@ class AgenticEvidenceVerifier:
                     )
                 if not _denies:
                     continue
-                _g = _broker._grep(_rx.pattern, project_id, own=True, where=True)
+                _g = _broker._grep(_rx.pattern, project_id, where=True)
                 if _g.startswith("[GREP: no matches"):
                     if not _as:
                         _out.append(
@@ -34466,7 +34466,9 @@ class AgenticToolBroker:
     # Lines a call site runs on through to show its arguments
     # (call_sites_of, _grep).
     _GREP_CALL_LINES = 8
-    _MAX_GREP_SCAN_CHARS = 2_000_000
+    # How many symbols a step's GREP names when it found more lines than it
+    # shows (_grep, tally).
+    _GREP_OWNERS_MAX = 40
     _MAX_MEMORY_RESULT_CHARS = 12_000
     _MAX_MEMORY_QUERY_CHARS = 300
 
@@ -34618,7 +34620,7 @@ class AgenticToolBroker:
             if name == "CALLEES":
                 return self._edges(arg, project_id, incoming=False)
             if name == "GREP":
-                return self._grep(arg, project_id)
+                return self._grep(arg, project_id, tally=True)
             if name == "WRITERS":
                 return self._writers(arg, project_id)
         except Exception as e:
@@ -35355,22 +35357,28 @@ class AgenticToolBroker:
         self,
         pattern: str,
         project_id: str,
-        own: bool = False,
         where: bool = False,
         whole_call: bool = False,
         blocks: Optional[List[Any]] = None,
+        tally: bool = False,
     ) -> str:
-        """Capped scan over live block contents (the Section-4 lesson:
-        every free-text scan gets a hard budget). The pattern itself is
-        LLM-authored, so it is length-capped before compilation — long
-        nested-quantifier expressions are where catastrophic
-        backtracking hides.
+        """Scan over the live blocks' contents, the whole of every one, with
+        at most _MAX_GREP_LINES lines shown. The pattern is LLM-authored, so
+        it is length-capped before compilation — long nested-quantifier
+        expressions are where catastrophic backtracking hides.
 
-        `own` is for a pattern the pipeline built around an escaped name
-        (WRITERS): linear, so the char budget does not apply. That budget
-        stopped at 2M chars, and in this 3.7M-char plugin everything from
-        line ~40,000 on — Filter, where the turn's state is written — was
-        never scanned. `where` names the innermost symbol holding each hit,
+        A step's scan used to stop after 2M chars (the pipeline's own did
+        not). In this 3.8M-char plugin that left everything from char 2M on
+        unread, ForgeFactTriangulation included: round 32's fourth turn
+        searched "falsified", was shown 20 lines from the top of the file,
+        and its claim that _forge_verdict alone returns the cause — false,
+        firm_gate and both_gate return it too — was confirmed.
+
+        `tally` (a step's GREP) keeps scanning past the lines shown, and the
+        header says how many lines there are and every symbol they are in,
+        so lines not shown never read as lines not there; it also says when
+        the scan was of the whole code, and when the pattern was read as
+        plain text. `where` names the innermost symbol holding each hit,
         which is what a step asks next. `whole_call` runs a hit on through
         the lines its parentheses open, at most _GREP_CALL_LINES: a call
         written over several lines showed its first, and round 28's
@@ -35379,24 +35387,21 @@ class AgenticToolBroker:
         not Python)."""
         if len(pattern) > 200:
             return "[GREP: pattern longer than 200 chars — refine it]"
+        _plain = False
         try:
             rx = re.compile(pattern)
         except re.error:
             rx = re.compile(re.escape(pattern))
+            _plain = True
         state = self._f._conversation_state_manager.get(project_id)
         hits: List[str] = []
-        scanned = 0
+        # tally: every line found, and the symbols holding them in file order.
+        _total = 0
+        _owners: Dict[str, int] = {}
         for blk in state.active_blocks.values() if blocks is None else blocks:
             if blk.obsolete or not getattr(blk, "content", ""):
                 continue
-            if scanned >= self._MAX_GREP_SCAN_CHARS and not own:
-                break
-            content = (
-                blk.content
-                if own
-                else blk.content[: self._MAX_GREP_SCAN_CHARS - scanned]
-            )
-            scanned += len(content)
+            content = blk.content
             path = getattr(blk, "file_path", "") or "?"
             spans = [
                 _s
@@ -35404,8 +35409,17 @@ class AgenticToolBroker:
                 if where and _s.line_start and _s.line_end
             ]
             _all_lines = content.splitlines()
+            _held: Optional[List[str]] = None
             for n, line in enumerate(_all_lines, 1):
                 _hit = rx.search(line)
+                if _hit and tally:
+                    _total += 1
+                    if _held is None:
+                        _held = self._line_owners(blk, len(_all_lines))
+                    _q = _held[n] or "(module level)"
+                    _owners[_q] = _owners.get(_q, 0) + 1
+                    if len(hits) >= self._MAX_GREP_LINES:
+                        continue
                 if _hit:
                     _in = self._symbol_at(spans, n)
                     _text, _cut = line.strip(), 160
@@ -35424,13 +35438,59 @@ class AgenticToolBroker:
                             _k += 1
                         _cut = 400
                     hits.append(f"{path}:{n}:{_in} {_text[:_cut]}")
-                    if len(hits) >= self._MAX_GREP_LINES:
+                    if len(hits) >= self._MAX_GREP_LINES and not tally:
                         break
-            if len(hits) >= self._MAX_GREP_LINES:
+            if len(hits) >= self._MAX_GREP_LINES and not tally:
                 break
+        _how = (
+            " — read as plain text: not a valid regular expression"
+            if _plain and tally
+            else ""
+        )
         if not hits:
-            return f"[GREP: no matches for {pattern!r}]"
-        return f"### GREP {pattern!r} ({len(hits)} line(s), capped)\n" + "\n".join(hits)
+            return (
+                f"[GREP: no matches for {pattern!r}"
+                + (" — the whole code was searched" if tally else "")
+                + _how
+                + "]"
+            )
+        if tally and _total > len(hits):
+            _shown = list(_owners.items())[: self._GREP_OWNERS_MAX]
+            _in = ", ".join(f"{_q} ({_c})" for _q, _c in _shown)
+            _rest = len(_owners) - self._GREP_OWNERS_MAX
+            _head = (
+                f"{len(hits)} of {_total} line(s) shown; the whole code was "
+                f"searched, and the {_total} are in {len(_owners)} place(s): "
+                + _in
+                + (f", and {_rest} more" if _rest > 0 else "")
+            )
+        elif tally:
+            _head = f"{len(hits)} line(s); the whole code was searched"
+        else:
+            _head = f"{len(hits)} line(s)" + (
+                ", capped" if len(hits) >= self._MAX_GREP_LINES else ""
+            )
+        return f"### GREP {pattern!r} ({_head}{_how})\n" + "\n".join(hits)
+
+    @staticmethod
+    def _line_owners(blk: Any, n_lines: int) -> List[str]:
+        """The innermost symbol holding each line of `blk`, by line number
+        from 1, "" outside every symbol: what _symbol_at answers for one
+        line, for all of them at once."""
+        _own = [""] * (n_lines + 2)
+        _spans = sorted(
+            (
+                _s
+                for _s in getattr(blk, "symbols", None) or []
+                if _s.line_start and _s.line_end
+            ),
+            key=lambda _s: (_s.line_start, -_s.line_end),
+        )
+        for _s in _spans:
+            _q = qualify_symbol_name(_s.name, _s.parent_symbol)
+            for _n in range(max(1, _s.line_start), min(_s.line_end, n_lines) + 1):
+                _own[_n] = _q
+        return _own
 
     @staticmethod
     def _symbol_at(spans: List[Any], n: int) -> str:
@@ -35523,7 +35583,6 @@ class AgenticToolBroker:
             _g = self._grep(
                 text_rx,
                 project_id,
-                own=True,
                 where=True,
                 whole_call=kind == "calls",
                 blocks=_as_text,
@@ -35596,7 +35655,7 @@ class AgenticToolBroker:
             + r"|discard|remove)\()"
         )
         # Region: delegate to the scan, relabel the output
-        _out = self._grep(_pat, project_id, own=True, where=True)
+        _out = self._grep(_pat, project_id, where=True)
         if _out.startswith("[GREP: no matches"):
             return f"[WRITERS: no assignment sites for '{_n}']"
         if _out.startswith("### GREP"):
