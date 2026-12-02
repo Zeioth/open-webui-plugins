@@ -14,6 +14,7 @@ import sys
 if "/app/backend/data/custom_lib" not in sys.path:
     sys.path.append("/app/backend/data/custom_lib")
 
+import json
 import os
 import re
 import traceback
@@ -148,6 +149,10 @@ class Tools:
         SEARXNG_MAX_RESULTS: int = Field(default=10)
         PREFLIGHT_TIMEOUT: int = Field(default=5)
         CRAWL4AI_BASE_URL: str = Field(default="http://host.docker.internal:11235")
+        CRAWL4AI_API_TOKEN: str = Field(
+            default="",
+            description="Bearer token for the Crawl4AI server (required since Crawl4AI 0.9: without it the server only listens on loopback). Must match CRAWL4AI_API_TOKEN of the crawl4ai container.",
+        )
         CRAWL4AI_USER_AGENT: str = Field(
             default="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.1.2.3 Safari/537.36"
         )
@@ -212,12 +217,14 @@ class Tools:
         CHROMA_DB_PATH: str = Field(default="./chroma_cache")
         LLM_BASE_URL: str = Field(default="http://localhost:8080")
         LLM_API_TOKEN: str = Field(default="")
-        LLM_PROVIDER: str = Field(default="llamacpp/schematron-3b-q4_k_m.gguf")
+        LLM_PROVIDER: str = Field(
+            default="llamacpp/Kwaipilot_KAT-Coder-V2.5-Dev-APEX-MTP-I-Compact-v2D-lite"
+        )
         EXPANSION_LLM_PROVIDER: str = Field(
-            default="llamacpp/llama-3.2-3b-instruct-q4_k_m.gguf"
+            default="llamacpp/Kwaipilot_KAT-Coder-V2.5-Dev-APEX-MTP-I-Compact-v2D-lite"
         )
         FILTER_LLM_PROVIDER: str = Field(
-            default="llamacpp/llama-3.2-3b-instruct-q4_k_m.gguf"
+            default="llamacpp/Kwaipilot_KAT-Coder-V2.5-Dev-APEX-MTP-I-Compact-v2D-lite"
         )
         REFINEMENT_LLM_PROVIDER: str = Field(default="")
         RESEARCH_MODE_POLICY: Literal["always", "never", "auto"] = Field(default="auto")
@@ -4363,6 +4370,9 @@ Generate ONLY the new query string, nothing else."""
         )
 
         headers = {"Content-Type": "application/json"}
+        crawl4ai_token = (self.valves.CRAWL4AI_API_TOKEN or "").strip()
+        if crawl4ai_token:
+            headers["Authorization"] = f"Bearer {crawl4ai_token}"
         payload = {
             "urls": urls,
             "browser_config": browser_config.dump(),
