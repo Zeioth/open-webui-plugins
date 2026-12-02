@@ -215,7 +215,7 @@ class Tools:
         SEMANTIC_FILTER_MAX_URLS: int = Field(default=None, ge=1)
         CACHE_TTL_HOURS: int = Field(default=6, ge=1)
         CHROMA_DB_PATH: str = Field(default="./chroma_cache")
-        LLM_BASE_URL: str = Field(default="http://localhost:8080")
+        LLM_BASE_URL: str = Field(default="http://host.docker.internal:8080")
         LLM_API_TOKEN: str = Field(default="")
         LLM_PROVIDER: str = Field(
             default="llamacpp/Kwaipilot_KAT-Coder-V2.5-Dev-APEX-MTP-I-Compact-v2D-lite"
