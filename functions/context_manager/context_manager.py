@@ -256,7 +256,7 @@ _DEADLINE_RETRY_MIN_S = 3.0
 #
 #  1. MODELS AND ENUMS
 #       ExperimentDesign · PeerReviewResult · HypothesisDossier
-#       CompetitionRecord · DetectionCatalog · UseCase · ContentType
+#       CompetitionRecord · UseCase · ContentType
 #       CodeSymbol · CodeBlock · Edge
 #
 #  2. SHARED UTILITIES
@@ -329,8 +329,6 @@ _DEADLINE_RETRY_MIN_S = 3.0
 #       InletOrchestrator · Valves · Filter
 #
 # ==========================================================================
-
-_db_global_lock = threading.Lock()
 
 # LTM "never expires" sentinel: 2100-01-01 UTC. Chroma metadata must be
 # str/int/float/bool (None is rejected on upsert), and OMITTING expires_at
@@ -1054,6 +1052,8 @@ _ACCOUNT_FATES: Dict[str, Dict[str, str]] = {
         "rival_other": "it was weighed against the winner and not separated",
         "buried_lead": "Ruled out",
         "rival_lead": "Still standing",
+        "about": "an account of {names}",
+        "unnamed": "an account the forge built",
     },
     "es": {
         "buried_falsified": "la evidencia del índice la contradijo",
@@ -1062,6 +1062,8 @@ _ACCOUNT_FATES: Dict[str, Dict[str, str]] = {
         "rival_other": "se sopesó frente a la ganadora y no quedó separada",
         "buried_lead": "Descartada",
         "rival_lead": "Sigue en pie",
+        "about": "una explicación sobre {names}",
+        "unnamed": "una de las explicaciones candidatas",
     },
 }
 
@@ -1081,6 +1083,11 @@ def _account_outline_body(accounts: Optional[List[dict]], kind: str, lang: str) 
     The long directive never had this problem because it renders the
     accounts itself. This is that same content, folded into the one line
     per section the outline format allows.
+
+    A hypothesis is written in English, as the forge writes it; a line in
+    another language names the code it is about instead (_code_names):
+    round 31's eighth answer copied the line as it stood, English inside
+    Spanish.
 
     Returns "" when there is nothing to state, which leaves whatever the
     outline wrote in place rather than blanking a section.
@@ -1109,6 +1116,13 @@ def _account_outline_body(accounts: Optional[List[dict]], kind: str, lang: str) 
         # forge, because this is the only place the text is shown to a
         # reader and the qualifier is correct everywhere else it is used.
         _h = _PASTED_QUALIFIER_RE.sub("", str(_a.get("hypothesis") or "")).strip()
+        if lang != "en":
+            _names = _code_names(_h)[:3]
+            _h = (
+                _f["about"].format(names=", ".join(f"`{_n}`" for _n in _names))
+                if _names
+                else _f["unnamed"]
+            )
         _parts.append(f"{_lead}: {_h} — {_how}")
     return "; ".join(_parts) + "."
 
@@ -1124,6 +1138,7 @@ _GAPS_WORDS: Dict[str, Dict[str, str]] = {
             "nothing was left unverified."
         ),
         "open": "{n} claim(s) were not settled against the code",
+        "open_about": "{n} claim(s) about {names} were not settled against the code",
         "unop": "{n} claim(s) had nothing in the code to check them against",
         "asked": (
             "the question names {names}, and this turn never read its code"
@@ -1135,6 +1150,10 @@ _GAPS_WORDS: Dict[str, Dict[str, str]] = {
             "quedó nada sin verificar."
         ),
         "open": "{n} afirmación(es) no quedaron comprobadas contra el código",
+        "open_about": (
+            "{n} afirmación(es) sobre {names} no quedaron comprobadas contra el "
+            "código"
+        ),
         "unop": (
             "{n} afirmación(es) no tenían nada en el código con qué "
             "comprobarlas"
@@ -1278,12 +1297,6 @@ def _verdict_measured(kind: str, n: int, outcome: Tuple[str, int, int]) -> bool:
 _RELATION_NEGATED_RE = re.compile(
     r"(?:\b(?:no|nunca|jamás|never|not)\b|n't)(?:\s+\S+){0,2}?\s+"
     r"(?:llama|llaman|invoca|invocan|ejecuta|ejecutan|alcanza|alcanzan|usa|usan|"
-    r"call|calls|invoke|invokes|run|runs|execute|executes|reach|reaches|use|uses)\b",
-    re.I,
-)
-# A call relation stated at all.
-_RELATION_VERB_RE = re.compile(
-    r"\b(?:llama|llaman|invoca|invocan|ejecuta|ejecutan|alcanza|alcanzan|usa|usan|"
     r"call|calls|invoke|invokes|run|runs|execute|executes|reach|reaches|use|uses)\b",
     re.I,
 )
@@ -1609,6 +1622,32 @@ def _hedge_tests_claim(
     return _new, True
 
 
+def _tests_unrun_why(reason: str, lang: str) -> str:
+    """Why the turn's tests were not run, in the answer's language.
+
+    The runner gives its reason in English for the log, and round 30's
+    Spanish note printed it so: "(the tests call no project function or
+    class)". A reason not worded here, an exception's text, is left out of
+    a note in another language. Never raises.
+    """
+    _r = " ".join(str(reason or "").split())
+    if lang == "en" or not _r:
+        return _r
+    if lang != "es":
+        return ""
+    if _r.startswith("no whole body for "):
+        return "no se tiene el cuerpo completo de " + _r[len("no whole body for ") :]
+    if _r.startswith("the tests do not parse"):
+        return "los tests no son Python válido"
+    return {
+        "execution is off": "la ejecución está desactivada",
+        "no test function left": "no queda ninguna función de test",
+        "the tests call no project function or class": (
+            "los tests no llaman a ninguna función ni clase del proyecto"
+        ),
+    }.get(_r, "")
+
+
 def _tests_outcome_tail(lang: str, status: str, failed: int, total: int) -> str:
     """What became of the turn's tests, as the sentence that follows a claim
     put as their aim: "fail", "unrun" or "absent" (_hedge_tests_claim)."""
@@ -1705,13 +1744,29 @@ def _gaps_outline_body(
 
     `open_claims` are the texts of claims no check settled, in ledger order;
     up to two are quoted so the section names WHAT is open, not just how
-    much. Always returns a line: "nothing was left open" is a finding, and
-    an empty body is what let the placeholder in.
+    much. A claim is written in English (the claims contract), so a line in
+    another language names the code the claims are about instead: round 29's
+    fourth and fifth answers and round 31's fourth copied the line, quotes
+    and all, English inside Spanish. Always returns a line: "nothing was
+    left open" is a finding, and an empty body is what let the placeholder
+    in.
     """
     _w = _GAPS_WORDS.get(lang) or _GAPS_WORDS["en"]
     # ── Step 1: the parts that have something to report ──
     _parts: List[str] = []
-    if open_claims:
+    if open_claims and lang != "en":
+        _names: List[str] = []
+        for _t in open_claims:
+            _names += [_n for _n in _code_names(_t) if _n not in _names]
+        _parts.append(
+            _w["open_about"].format(
+                n=len(open_claims),
+                names=", ".join(f"`{_n}`" for _n in _names[:3]),
+            )
+            if _names
+            else _w["open"].format(n=len(open_claims))
+        )
+    elif open_claims:
         # Cut at a clause, else a word: "…as the count of cons…" was
         # copied into an answer as it stood, half a word and all.
         _quoted = [
@@ -1824,7 +1879,7 @@ def _replace_outline_section(outline: str, head: str, body: str) -> str:
     if _at < 0 or not str(body or "").strip():
         return outline
     _end = _at + 1
-    while _end < len(_lines) and not _ANSWER_HEADING_RE.match(_lines[_end].strip()):
+    while _end < len(_lines) and not _SECTION_HEAD_LINE_RE.match(_lines[_end].strip()):
         _end += 1
     while _end > _at + 1 and _lines[_end - 1].strip() in ("", "---"):
         _end -= 1
@@ -1845,7 +1900,15 @@ _DIRECTIVE_ECHO_PREFIXES: Tuple[str, ...] = (
     "This turn did NOT establish how these behave",
     "This turn was asked to make something, so How to proceed",
 )
-_ANSWER_HEADING_RE = re.compile(r"^##\s+\*\*[^*\n]+\*\*\s*$")
+# A section's heading line as the answer format writes it: "## **Name**".
+# Under the name _ANSWER_HEADING_RE until H109, which a second definition
+# further down (any heading of two or three hashes, read back from an
+# answer) replaced at import: what used it here matched "### Paso 1" too.
+_SECTION_HEAD_LINE_RE = re.compile(r"^##\s+\*\*[^*\n]+\*\*\s*$")
+# The heading lines an answer's directive offers, its outline's included.
+_OFFERED_HEADING_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+|\d+\.[ \t]+)?## \*\*([^*\n]+)\*\*"
+)
 
 
 def _placeholder_lines() -> Set[str]:
@@ -1931,14 +1994,16 @@ def _strip_ledger_annotations(text: str) -> Tuple[str, int]:
 
 
 def _scrub_history_answer(
-    text: str, live: bool = False
+    text: str, live: bool = False, offered: Iterable[str] = ()
 ) -> Tuple[str, Dict[str, int]]:
     """Remove from a past answer what the prompt said was not answer.
 
     `live`, for the answer just written (Filter._seal_live_answer): only the
-    notes, the echoed directives and a repeated cycle, which are not answer;
-    the annotations, placeholders and rules other seals and audits read are
-    left for them.
+    notes, the echoed directives, a repeated cycle and the sections outside
+    the format, which are not answer; the annotations, placeholders and
+    rules other seals and audits read are left for them. `offered`: the
+    headings the turn offered, which no other section may join
+    (_drop_sections); a section written twice goes whatever it is.
 
     Three things, each measured in one chat: a workspace note copied whole,
     with its label; the outline's placeholder line written as the body of a
@@ -1963,6 +2028,7 @@ def _scrub_history_answer(
         "glued_rules": 0,
         "annotations": 0,
         "outlet_notes": 0,
+        "sections": 0,
     }
     try:
         if not isinstance(text, str) or not text:
@@ -1981,7 +2047,7 @@ def _scrub_history_answer(
             if _l.lstrip().startswith("```"):
                 _fence = not _fence
                 continue
-            if _fence or not _ANSWER_HEADING_RE.match(_l.strip()):
+            if _fence or not _SECTION_HEAD_LINE_RE.match(_l.strip()):
                 continue
             if not _first:
                 _first = _l.strip()
@@ -1990,6 +2056,7 @@ def _scrub_history_answer(
                 _counts["repeat"] = 1
                 break
         _lines = _lines[:_cut]
+        _lines, _counts["sections"] = _drop_sections(_lines, offered)
         # ── Step 2: drop notes, echoed directives and placeholders ──
         _kept: List[str] = []
         _fence = False
@@ -2043,7 +2110,67 @@ def _scrub_history_answer(
             "glued_rules": 0,
             "annotations": 0,
             "outlet_notes": 0,
+            "sections": 0,
         }
+
+
+def _drop_sections(
+    lines: List[str], offered: Iterable[str] = ()
+) -> Tuple[List[str], int]:
+    """`lines` without each section written a second time and, when
+    `offered` names the turn's headings, without any section it does not
+    name: the heading, what it holds and the rule above it.
+
+    The format is a closed list, each heading once, and the directive says
+    so; the model is not bound by it. Round 31's seventh answer added a
+    "Código" section no outline offered, with is_falsified rewritten as
+    free functions and "# ... (implementation omitted for brevity)", code
+    the project does not have; its sixth wrote Stats twice. Stats is the
+    plugin's and always offered. A heading is read as the section it names
+    in any language (_SECTION_HEADINGS), so one written in English where
+    Spanish was offered is that section. Headings in fenced code are code.
+    Returns the lines and how many sections went.
+    """
+    _keys = {
+        _v.casefold(): _k for _t in _SECTION_HEADINGS.values() for _k, _v in _t.items()
+    }
+
+    def _key(_h: str) -> str:
+        _h = _h.strip().strip("#* ").strip().rstrip(":").strip()
+        return _keys.get(_h.casefold(), _h.casefold())
+
+    _allowed = {_key(_h) for _h in offered or ()}
+    if _allowed:
+        _allowed.add("stats")
+    _heads: List[int] = []
+    _fence = False
+    for _i, _l in enumerate(lines):
+        if _l.lstrip().startswith("```"):
+            _fence = not _fence
+        elif not _fence and _SECTION_HEAD_LINE_RE.match(_l.strip()):
+            _heads.append(_i)
+    # Each section from the rule and blank lines above its heading.
+    _starts: List[int] = []
+    _floor = 0
+    for _h in _heads:
+        _s = _h
+        while _s > _floor and lines[_s - 1].strip() in ("", "---"):
+            _s -= 1
+        _starts.append(_s)
+        _floor = _h + 1
+    _gone: Set[int] = set()
+    _seen: Set[str] = set()
+    _n = 0
+    for _j, _h in enumerate(_heads):
+        _k = _key(lines[_h])
+        if _k in _seen or (_allowed and _k not in _allowed):
+            _end = _starts[_j + 1] if _j + 1 < len(_heads) else len(lines)
+            _gone.update(range(_starts[_j], _end))
+            _n += 1
+        _seen.add(_k)
+    if not _n:
+        return lines, 0
+    return [_l for _i, _l in enumerate(lines) if _i not in _gone], _n
 
 
 # Function words, which appear in ordinary prose and almost never inside an
@@ -2951,262 +3078,6 @@ _MAX_CLAIMS_PER_STEP = 20
 # outputs measured at 0.149 and above, recorded corruptions at 0.113
 # and below.
 _DEGENERACY_COMPRESSION_MAX = 0.13
-
-
-class DetectionCatalog:
-    """
-    Everything this pipeline can DETECT about a turn, in one place.
-
-    Detection is spread across three unrelated mechanisms by necessity —
-    one LLM classification per turn, a cascade of regexes and a
-    CrossEncoder, plus content patterns that fire deep inside the
-    reasoning — and until this table there was nowhere to see the whole
-    of it. A reader had to know which of thirty regexes across twelve
-    classes mattered, and which of the classifier's ten fields anything
-    consumed.
-
-    This is documentation with a check attached, on the same reasoning
-    as the instruction recipes: a table nobody verifies drifts from the
-    code it claims to describe, and a stale map is worse than none
-    because it is believed. audit() resolves every mechanism named here
-    and reports the ones that no longer exist.
-
-    Nothing reads this catalogue at runtime. It changes no behaviour;
-    it exists so that "what can this system notice, and what happens
-    when it does" is one screen rather than a week of reading.
-    """
-
-    # (signal, what detects it, possible values, what changes because of it)
-    SIGNALS: Tuple[Tuple[str, str, str, str], ...] = (
-        # ── Per-turn LLM classification ──────────────────────────────
-        # One call per turn, cached by content hash. Every field below
-        # arrives from that single call; nothing here costs an extra one.
-        # ── The three classification axes ─────────────────────────────
-        # They sound alike, come from two different callers, and answer
-        # three DIFFERENT questions. Untangling that from the call sites
-        # took a week, so the framing lives here rather than in the
-        # reader's memory:
-        #   use_case      — how much material do I bring?
-        #   question_type — how hard do I think?
-        #   code_action   — do I EXECUTE the code?
-        # Only the third can cause an effect outside the model.
-        (
-            "code_action",
-            "classify_turn (LLM), wire key 'intent'",
-            "explain | modify | debug | refactor",
-            "Which operation the user wants ON THE CODE. Vetoes the "
-            "retrieval gate only when debug, since diagnosis is what the "
-            "pipeline is for. Also the only axis able to act outside the "
-            "model: 'debug' is one of two ways _verify_dynamic_needed "
-            "opens sandbox execution — though across seven runs the "
-            "planner emitted 237 steps and not one of kind "
-            "verify_dynamic, so that effect has never fired. Its live "
-            "second role is standing in for a failed pre-planner "
-            "(_question_type_or_code_action). NAME NOTE: the wire key "
-            "the model emits is still 'intent' and the prompt still asks "
-            "for it — that wording is what the 89% self-agreement figure "
-            "was measured against, so renaming it would be a change of "
-            "behaviour rather than of naming. classify_turn translates "
-            "at the boundary; nothing downstream sees 'intent'.",
-        ),
-        (
-            "question_type",
-            "AgenticPreplanner",
-            "descriptive | confirmatory | mechanism | exploratory",
-            "How hard the turn thinks: decides whether the plan carries "
-            "a hypothesize step, and therefore whether the forge and the "
-            "graveyard run at all. Self-agreement on repeated questions "
-            "measured at 83%, below use_case's 89% despite seeing more "
-            "context — it picks between four labels with no definition "
-            "of when each applies.",
-        ),
-        (
-            "use_case",
-            "classify_use_case cascade (see UseCase)",
-            "A architecture | B planning | C programming | "
-            "D refactoring | E scaffolding",
-            "The LOD profile: how much code, how many callers. "
-            "ARCHITECTURE also exempts the zero-claims abstention. And "
-            "the only axis that reaches the ANSWER: the opening heading is "
-            "always Conclusion, and this picks what belongs UNDER it in "
-            "AgenticSynthesisComposer._answer_format_directive — a "
-            "diagnosis, a relation, a decision or an edit — and, for "
-            "ARCHITECTURE and PLANNING, suppresses the Code section "
-            "unless direct_retrieval says the user asked for an artifact.",
-        ),
-        (
-            "cot_level",
-            "classify_turn (LLM)",
-            "1 | 2 | 3",
-            "Reasoning depth. 1 is the classifier saying a direct "
-            "answer suffices, and is one of the retrieval gate's five "
-            "conditions.",
-        ),
-        (
-            "direct_retrieval + retrieval_target",
-            "classify_turn (LLM)",
-            "bool + free text",
-            "Routes the turn to retrieval instead of the forge. "
-            "Requires four other signals to agree before it diverts.",
-        ),
-        (
-            "is_code_only",
-            "classify_turn (LLM)",
-            "bool",
-            "A paste with no question: ingested, acknowledged, no " "pipeline.",
-        ),
-        (
-            "has_request",
-            "classify_turn (LLM)",
-            "bool",
-            "Whether anything is being asked at all.",
-        ),
-        (
-            "multiclause",
-            "classify_turn (LLM)",
-            "bool",
-            "Chained commands need planning, so they never take the "
-            "retrieval shortcut.",
-        ),
-        (
-            "negates_reasoning",
-            "classify_turn (LLM)",
-            "bool",
-            "The user asked for no reasoning; the pipeline obeys.",
-        ),
-        # ── Explicit user control ────────────────────────────────────
-        (
-            "use-case command prefix",
-            "ContextBuilder._UC_COMMAND_RE",
-            "/arch /plan /code /refactor /scaffold",
-            "Overrides every other use-case signal, including the LLM. "
-            "Matched on the RAW query so a paste cannot bury it.",
-        ),
-        # ── Content patterns that gate reasoning ─────────────────────
-        (
-            "high-severity vocabulary",
-            "_EC10_CRITICAL_RE / _EC10_NEAR_MISS_RE",
-            "corruption, data loss, race, silent failure…",
-            "Promotes the writers rung of the investigation ladder and "
-            "exempts the hypothesis from early pruning.",
-        ),
-        (
-            "absence / universal goal",
-            "AgenticStepExecutor._SWEEP_GOAL_RE",
-            "'all callers of', 'anywhere', 'no place where'…",
-            "Selects the systematic sweep methodology for that step, "
-            "where enumeration must be exhaustive to mean anything.",
-        ),
-        (
-            "retrieval kind",
-            "AgenticPlanner._RETRIEVAL_DIFF_RE / _RETRIEVAL_APPLIED_RE",
-            "diff_stored | diff_compute (both served) | artifact "
-            "(sent to the pipeline)",
-            "Whether a retrieval is a lookup of something stored or a "
-            "diff to be computed against the index.",
-        ),
-        (
-            "claim shape",
-            "MetacognitiveReasoningEngine._CALL_RELATION_RE / "
-            "_NEG_RELATION_RE / _EXISTENCE_CLAIM_RE, "
-            "_CONTRACT_RETURN_RE / _CONTRACT_ASSERT_RE",
-            "'A calls B', 'A does not call B', 'X exists', 'X returns int'…",
-            "Which deterministic check rules on a claim: the call "
-            "graph, the symbol index, or the AST contract checker.",
-        ),
-        (
-            "self-contradiction",
-            "HypothesisForge._CLAIM_NEGATION_RE",
-            "a claim asserted alongside its own opposite",
-            "Both members are dropped before anything counts them: the "
-            "graph would confirm one whatever the hypothesis is worth.",
-        ),
-        (
-            "echoed scaffolding",
-            "_TIER_POINTER_RE / _SKELETON_RULE_RE",
-            "rendered context markers reappearing in the answer",
-            "The outlet cuts them: the model reciting its own context "
-            "is not an answer.",
-        ),
-        (
-            "pasted upload",
-            "_PASTED_UPLOAD_RE",
-            "an attachment rendered into the message",
-            "Routes to ingestion rather than to a question.",
-        ),
-        (
-            "anomaly / deliverable framing",
-            "AgenticPreplanner._ANOMALY_RE / _DELIVERABLE_RE",
-            "symptom reports against build requests",
-            "Chooses the framing the pre-planner explores, which "
-            "decides what the whole turn treats as the question.",
-        ),
-    )
-
-    @classmethod
-    def audit(cls) -> str:
-        """
-        Report the catalogue, and flag entries whose mechanism is gone.
-
-        A name here is checked against the live module: a class-owned
-        pattern must still be an attribute of that class, a module-level
-        one must still be a global. Renaming a regex without updating
-        this table therefore shows up as MISSING instead of quietly
-        making the map wrong.
-        """
-        _out = ["Detection catalogue", ""]
-        _missing = 0
-        for _name, _mech, _vals, _effect in cls.SIGNALS:
-            _bad = []
-            # "Class.FIRST_RE / SECOND_RE" is the natural shorthand for a
-            # pair owned by one class, and reading SECOND_RE as a global
-            # reported three false MISSINGs on the first run. An
-            # unqualified name inherits the last qualifier seen in the
-            # same entry, and only falls back to module scope when the
-            # entry named no class at all.
-            # A comma starts a fresh group, so a module-level pair listed
-            # after a class-owned one does not inherit that class.
-            _toks = [
-                (_g, _t)
-                for _g in _mech.split(",")
-                for _t in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*_RE\b", _g)
-            ]
-            _last_owner = ""
-            _last_group = None
-            for _group, _tok in _toks:
-                if _group is not _last_group:
-                    _last_owner = ""
-                    _last_group = _group
-                _owner, _, _attr = _tok.rpartition(".")
-                if _owner:
-                    _last_owner = _owner
-                else:
-                    _owner = _last_owner
-                if _owner:
-                    _cls = globals().get(_owner)
-                    _ok = _cls is not None and hasattr(_cls, _attr)
-                else:
-                    _ok = _attr in globals()
-                if not _ok:
-                    _bad.append(_tok)
-            _missing += len(_bad)
-            _out.append(f"{_name}")
-            _out.append(f"    detected by : {_mech}")
-            _out.append(f"    values      : {_vals}")
-            _out.append(f"    changes     : {_effect}")
-            if _bad:
-                _joined = ", ".join(_bad)
-                _out.append(f"    *** MISSING : {_joined}")
-            _out.append("")
-        _out.append(
-            f"{len(cls.SIGNALS)} signal(s); "
-            + (
-                "all mechanisms resolve"
-                if not _missing
-                else f"{_missing} mechanism(s) MISSING"
-            )
-        )
-        return "\n".join(_out)
 
 
 # The two sides of an experimentum crucis round. The model answers
@@ -7131,155 +7002,6 @@ _NO_CAUSE_SAID_RE = re.compile(
     r"|\bno cause\b|\bnot established\b|\bunverified\b|\bcould not establish",
     re.IGNORECASE,
 )
-
-# A sentence that presents what it says as a finding of the checks: "El
-# código confirma que …", "se verificó que …", "the code shows that …".
-_CONFIRMS_THAT_RE = re.compile(
-    r"\b(?:confirm(?:a|an|ó|aron|ado|ada|s|ed)|demuestra(?:n)?|muestra(?:n)?|"
-    r"verific(?:a|an|ó|aron)|corrobora(?:n)?|constata(?:n)?|establece(?:n)?|"
-    r"shows?|showed|demonstrates|proves|verifie[sd]|establishes)\s+(?:que|that)\b",
-    re.I,
-)
-# The words before such a verb that make it no finding: a negation, a
-# condition, an aim ("no confirma que", "si el código muestra que").
-_CONFIRM_NOT_ASSERTED_RE = re.compile(
-    r"(?:\b(?:no|not|nunca|ni|sin|never|cannot)|n't)\s+(?:\w+\s+){0,2}$"
-    r"|\b(?:si|if|para|to|hasta|until|cuando|when|whether)\s+(?:\S+\s+){0,3}$",
-    re.I,
-)
-# A sentence that already says what it states is not settled.
-_SAYS_UNSETTLED_RE = re.compile(
-    r"\bsin verificar\b|\bno (?:se )?(?:verific|confirm|le[yí]d?)\w*"
-    r"|\bunverified\b|\bnot (?:been )?(?:verified|confirmed|read|settled|"
-    r"established)\b|\bqueda(?:n)? (?:abiert|pendient|sin)\w*"
-    r"|\bremains? (?:open|unverified)\b",
-    re.I,
-)
-# The head of a sentence whose finding is all that follows it.
-_CONFIRMS_HEAD_RE = re.compile(
-    r"^(?:(?:el|la|los|las)\s+(?:código|evidencia|lectura|índice|cuerpo)"
-    r"(?:\s+de\s+`[^`\n]+`)?\s+|se\s+|the\s+(?:code|evidence|reading|index|body)"
-    r"(?:\s+of\s+`[^`\n]+`)?\s+|it\s+is\s+)?"
-    r"(?:confirm(?:a|an|ó|s|ed)|demuestra(?:n)?|muestra(?:n)?|verific(?:a|an|ó)|"
-    r"shows?|demonstrates|proves|verifie[sd]|establishes)\s+(?:que|that)\s+",
-    re.I,
-)
-# How a sentence the checks did not back is said (_hedge_unbacked_evidence):
-# in front of one whose finding is all that follows its head, after any
-# other. {t} names what no check confirmed.
-_UNBACKED_SAID = {
-    "es": (
-        "Sin verificar lo que dice de {t} (ninguna comprobación de este turno "
-        "lo confirmó): ",
-        " Lo que dice de {t} está sin verificar: ninguna comprobación de este "
-        "turno lo confirmó.",
-    ),
-    "en": (
-        "What this says of {t} is unverified (no check this turn confirmed "
-        "it): ",
-        " What it says of {t} is unverified: no check this turn confirmed it.",
-    ),
-}
-_CODE_TERM_WORDS = frozenset(
-    {
-        "true", "false", "none", "self", "cls", "dict", "list", "str", "int",
-        "len", "bool", "set", "tuple", "return", "and", "or", "not", "if",
-        "else", "for", "in", "is", "def", "class", "async", "await", "lambda",
-        "get", "items",
-    }
-)
-_CODE_IDENT_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
-_BARE_CODE_TERM_RE = re.compile(
-    r"(?<![\w`.])(?:[A-Za-z_]\w*\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\w*_\w+)"
-    r"(?![\w`])"
-)
-
-
-def _verified_corpus(claims: List[Any], extra: List[str]) -> str:
-    """What this turn's checks read and settled, as one casefolded text.
-
-    A confirmed claim's statement, its reading and the symbols it cites;
-    of a refuted or contested one (_contested_keys) only the reading,
-    which is code read; and `extra`, the facts read from the index. Never
-    a claim nothing settled, a synthesis, or a candidate the competition
-    tested.
-    """
-    _both = _contested_keys(claims)
-    _parts: List[str] = [str(_x or "") for _x in extra or []]
-    for _c in claims or []:
-        _v = str(getattr(_c, "verification", "") or "")
-        if _v not in ("confirmed", "refuted"):
-            continue
-        _parts.append(str(getattr(_c, "verification_detail", "") or ""))
-        if _v == "confirmed" and _refuted_key(_c) not in _both:
-            _parts.append(str(getattr(_c, "text", "") or ""))
-            _parts += [str(_q) for _q in getattr(_c, "valid_qids", None) or []]
-            _parts.append(str(getattr(_c, "subject", "") or ""))
-    return " ".join(" ".join(_parts).casefold().split())
-
-
-def _code_terms(sentence: str) -> List[str]:
-    """The code a sentence names: what it puts in backticks, a «quoted» text
-    of two words or more or with code in it, and the dotted or underscored
-    names it writes bare. Each once, in order; not Python's own words."""
-    # Markdown italics, not code: "_Sin …", "… símbolos._".
-    _s = re.sub(
-        r"(?<![\w`])_(?=[A-ZÁÉÍÓÚÑ¿¡])|(?<=[.!?:;,])_(?!\w)", "", str(sentence)
-    )
-    _out: List[str] = []
-    for _span in re.findall(r"`([^`\n]{1,160})`", _s):
-        _ids = _CODE_IDENT_RE.findall(_span)
-        if len(_ids) == 1 and _ids[0] == _span.strip():
-            _out.append(_span.strip())
-        else:
-            _out += [_i for _i in _ids if "_" in _i or "." in _i]
-    for _lit in re.findall(r"«([^»\n]{3,100})»", _s):
-        if len(_lit.split()) >= 2 or re.search(r"[_.(){}=\[\]]", _lit):
-            _out.append(_lit.strip())
-    for _b in _BARE_CODE_TERM_RE.findall(re.sub(r"`[^`\n]*`|«[^»\n]*»", " ", _s)):
-        _parts = _b.split(".")
-        if (
-            _b.isascii()
-            and not _b.endswith("_")
-            and ("." not in _b or max(len(_x) for _x in _parts) >= 3)
-        ):
-            _out.append(_b)
-    _seen: Set[str] = set()
-    _res: List[str] = []
-    for _x in _out:
-        _k = " ".join(_x.casefold().split())
-        if len(_k.strip("_")) < 3 or _k in _CODE_TERM_WORDS or _k in _seen:
-            continue
-        _seen.add(_k)
-        _res.append(_x)
-    return _res
-
-
-def _term_backed(term: str, corpus: str) -> bool:
-    """Whether the checks' text (_verified_corpus) names a term. A text
-    quoted from a log carries the run's numbers ("x8"): its words are what
-    the code holds."""
-    _t = " ".join(str(term).casefold().split())
-    if _t in corpus:
-        return True
-    _chunks = [_c.strip() for _c in re.split(r"\d+", _t) if len(_c.strip()) >= 4]
-    return bool(_chunks) and all(_c in corpus for _c in _chunks)
-
-
-def _unbacked_confirmation(sentence: str, corpus: str) -> List[str]:
-    """What a sentence presents as a finding of the checks that no check
-    of the turn names (_verified_corpus), or [] when it presents nothing as
-    one, says it is not settled, or names only what the checks read."""
-    _s = str(sentence or "")
-    if _SAYS_UNSETTLED_RE.search(_s):
-        return []
-    if not any(
-        not _CONFIRM_NOT_ASSERTED_RE.search(_s[max(0, _m.start() - 30) : _m.start()])
-        for _m in _CONFIRMS_THAT_RE.finditer(_s)
-    ):
-        return []
-    return [_x for _x in _code_terms(_s) if not _term_backed(_x, corpus)]
-
 
 # A file name a claim put in front of a symbol (AgenticEvidenceLedger.
 # _canonical_qid).
@@ -12312,10 +12034,8 @@ class ContextBuilder:
     # ── Use-case detection patterns ──────────────────────────────
     # Class-level because they are constants: instance attributes
     # recompiled the same five patterns for every ContextBuilder, and
-    # left them invisible to DetectionCatalog.audit(), which resolves
-    # a documented mechanism against the class that owns it. Every
-    # other pattern in this file already lives at class or module
-    # scope; these were the exception.
+    # left them out of class scope. Every other pattern in this file
+    # already lives at class or module scope; these were the exception.
     # Refactor (D) is tested BEFORE architecture (A).
     _UC_COMMAND_RE = re.compile(
         r"^\s*/(arch|plan|code|refactor|scaffold)\b", re.IGNORECASE
@@ -16302,12 +16022,23 @@ class SignatureExtractor:
                 self._owner_stack: List[str] = []
                 self._local_stack: List[FrozenSet[str]] = []
                 self._scope_kinds: List[str] = []
+                # Per class being walked, its bases by the name they are
+                # written with (super().m, in visit_Call).
+                self._bases_stack: List[List[str]] = []
 
             def visit_ClassDef(self, node: ast.ClassDef):
                 self._class_stack.append(node.name)
+                self._bases_stack.append(
+                    [
+                        _b.id if isinstance(_b, ast.Name) else _b.attr
+                        for _b in node.bases
+                        if isinstance(_b, (ast.Name, ast.Attribute))
+                    ]
+                )
                 self._scope_kinds.append("class")
                 self.generic_visit(node)
                 self._scope_kinds.pop()
+                self._bases_stack.pop()
                 self._class_stack.pop()
 
             def _visit_function(self, node):
@@ -16340,7 +16071,23 @@ class SignatureExtractor:
                 # conditional written in its place (_call_targets) ──
                 callees: List[str] = []
                 for _f in _call_targets(node.func):
-                    if isinstance(_f, ast.Attribute):
+                    if (
+                        isinstance(_f, ast.Attribute)
+                        and isinstance(_f.value, ast.Call)
+                        and isinstance(_f.value.func, ast.Name)
+                        and _f.value.func.id == "super"
+                    ):
+                        # super().m(...) runs m of a base of the class it is
+                        # written in. Filed bare, as any m, CodeBlock's one
+                        # super().__init__ made it a caller of every
+                        # __init__ in the project, and round 31 confirmed
+                        # "BackgroundTask.__init__ has no callers other than
+                        # CodeBlock.__init__". Filed under each base, a base
+                        # the project does not define (BaseModel) is a call
+                        # out of it.
+                        _bases = self._bases_stack[-1] if self._bases_stack else []
+                        callees.extend(f"{_b}.{_f.attr}" for _b in _bases)
+                    elif isinstance(_f, ast.Attribute):
                         callees.append(_f.attr)
                     # Its own helper, a parameter, a closure's variable: an
                     # edge to whatever symbol shares the name is false.
@@ -23180,6 +22927,10 @@ def _relation_edge_status(idx: Any, caller: str, callee: str, project_id: str) -
         over by reference (_DYNAMIC_DISPATCH_CALLS); "absent" otherwise.
     """
     callee_bare = callee.split(".")[-1]
+    # Calling a class runs its __init__: "A calls X.__init__" is drawn as an
+    # edge to X (round 31: _build_tasks → BackgroundTask), which the tail
+    # "__init__" never matched.
+    made = callee.rsplit(".", 1)[0] if callee_bare == "__init__" else ""
     start = set(idx.get_qualified_names_for(caller, project_id))
     # A class does not call anything; its methods do, and "ActivationEngine
     # calls _prepare_seed_symbols" means one of them does. Read as the class
@@ -23200,6 +22951,11 @@ def _relation_edge_status(idx: Any, caller: str, callee: str, project_id: str) -
             tail = e.dst.split(".")[-1]
             if tail == callee_bare and e.type in ("calls", "reads", "writes"):
                 _reach = _edge_reaches(idx, e.dst, callee, project_id, cq)
+                if _reach:
+                    return "direct"
+                ambiguous = ambiguous or _reach is None
+            if made and e.type == "calls" and tail == made.split(".")[-1]:
+                _reach = _edge_reaches(idx, e.dst, made, project_id, cq)
                 if _reach:
                     return "direct"
                 ambiguous = ambiguous or _reach is None
@@ -23225,8 +22981,11 @@ def _relation_edge_status(idx: Any, caller: str, callee: str, project_id: str) -
                 if e.type != "calls":
                     continue
                 tail = e.dst.split(".")[-1]
-                if tail == callee_bare:
-                    _reach = _edge_reaches(idx, e.dst, callee, project_id, sq)
+                if tail == callee_bare or (made and tail == made.split(".")[-1]):
+                    _reach = _edge_reaches(
+                        idx, e.dst, callee if tail == callee_bare else made,
+                        project_id, sq,
+                    )
                     if _reach:
                         return "indirect"
                     ambiguous = ambiguous or _reach is None
@@ -35861,6 +35620,10 @@ def _call_sites(broker: "AgenticToolBroker", sym: str, project_id: str) -> str:
     """
     try:
         _bare = str(sym or "").rsplit(".", 1)[-1]
+        # Calling a class runs its __init__, and a call named __init__ is a
+        # super() of some other class's (round 31 listed CodeBlock's).
+        if _bare == "__init__" and "." in str(sym):
+            _bare = str(sym).rsplit(".", 2)[-2]
         if not re.fullmatch(r"\w{2,60}", _bare):
             return f"[CALLERS: '{str(sym)[:40]}' is not an identifier]"
         _hits = broker.call_sites_of(_bare, project_id)
@@ -38201,7 +37964,7 @@ class AgenticSynthesisComposer:
                 _s.output = (_s.output or "").replace(_REPAIR_MARK + "\n", "")
                 _s.output = _s.output.replace(_REPAIR_MARK, "")
         _vc = ledger.verification_counts() if ledger is not None else {}
-        lines += self._answer_format_directive(
+        _directive = self._answer_format_directive(
             ok,
             bad,
             _has_code,
@@ -38244,6 +38007,16 @@ class AgenticSynthesisComposer:
             str(getattr(self._f, "_serial_contradicted", "") or ""),
             _code_action,
         )
+        # The headings the answer is offered, its outline's or the long
+        # directive's, which the outlet holds it to (_seal_live_answer).
+        self._f._answer_offered_headings = tuple(
+            dict.fromkeys(
+                _m.group(1).strip()
+                for _l in _directive
+                for _m in _OFFERED_HEADING_RE.finditer(str(_l))
+            )
+        )
+        lines += _directive
         return "\n".join(lines).rstrip()
 
     # ──────────────────────────────────────────────────────────────────────
@@ -38358,7 +38131,7 @@ class AgenticSynthesisComposer:
         heading became variable, and a fifth would have pointed at
         nothing on three of the five cases.
 
-        The other two axes (see DetectionCatalog) reach this shape only
+        The other two axes (question type, intent) reach this shape only
         indirectly: question_type decides whether hypotheses are forged,
         and therefore whether the two rival sections can exist at all;
         intent decides whether the evidence includes anything that was
@@ -39847,7 +39620,9 @@ class AgenticOrchestrator:
                 if not _unrun:
                     return outline
                 _outcome = ("unrun", len(_unrun), len(_written))
-                _why = str((ran or {}).get("reason", "") or "")[:100]
+                _why = _tests_unrun_why(
+                    str((ran or {}).get("reason", "") or ""), lang
+                )[:100]
                 _say = (
                     f"De los {len(_written)} test(s) escritos en este turno, "
                     f"{len(_unrun)} no se ejecutaron"
@@ -40188,11 +39963,13 @@ class AgenticOrchestrator:
         version written over takes its unsettled claims out of the ledger,
         since the answer no longer makes them; its refuted ones stay, so the
         workspace still says what is false. The gaps line is counted again
-        from the ledger as the check leaves it, into `fixed_bodies`. A
-        conclusion that stands is marked (_conclusion_stood), and the answer
-        opens with it. Never raises.
+        from the ledger as the check leaves it, into `fixed_bodies`.
+
+        How the answer opens stays the final model's: made to open with the
+        conclusion that stood, word for word, round 31's copied the outline
+        whole, one line a section (turns 3 and 4), or wrote the answer twice,
+        the forced copy first (turn 2). Never raises.
         """
-        self._f._conclusion_stood = False
         try:
             _hh = _SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"]
             _checked = False
@@ -40204,7 +39981,6 @@ class AgenticOrchestrator:
                     break
                 _checked = True
                 if not _v["refuted"] and not _v["open"]:
-                    self._f._conclusion_stood = True
                     self._f._log_debug(
                         "🤖 Outline: the conclusion stands — every claim it "
                         "makes held"
@@ -40320,108 +40096,6 @@ class AgenticOrchestrator:
             self._f._log_debug(
                 "🤖 Outline: the conclusion asserted a cause the competition did "
                 "not establish — it now opens with the no-cause line"
-            )
-            return "\n".join(_lines)
-        except Exception:
-            return outline
-
-    def _hedge_unbacked_evidence(self, outline: str, lang: str) -> str:
-        """Say unverified what the evidence section presents as confirmed and
-        no check of the turn confirmed.
-
-        The outline reads its workspace alone, without the code, so a finding
-        it writes can only come from there. Round 25's third turn wrote "El
-        código confirma que `_carries` solo es verdadero cuando … y que el
-        contador de «sent as its own message» se incrementa exclusivamente
-        para las llamadas que cumplen esa condición": no claim had settled
-        it, the first half was a claim left unsettled, and the conclusion
-        above called the same account an unverified candidate. A sentence
-        that presents itself as a finding (_CONFIRMS_THAT_RE) and names code
-        no confirmed claim, refuting reading or index fact names
-        (_verified_corpus) is said unverified as to that code
-        (_UNBACKED_SAID): in front of it when its finding is all that
-        follows its head, after it otherwise. Any other sentence, and every
-        other section, is left as written. Never raises: the outline
-        unchanged.
-        """
-        try:
-            _head = (_SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"])[
-                "evidence"
-            ]
-            _lines = str(outline or "").split("\n")
-            _at = next(
-                (
-                    _i
-                    for _i, _l in enumerate(_lines)
-                    if _l.strip().strip("#*- ").strip().split(":")[0] == _head
-                ),
-                -1,
-            )
-            if _at < 0:
-                return outline
-            _ag = getattr(self._f, "_agentic", None)
-            _corpus = _verified_corpus(
-                list(getattr(getattr(self, "_ledger", None), "claims", None) or []),
-                [
-                    str(getattr(_ag, "_graph_listing", "") or ""),
-                    str(getattr(_ag, "_named_relation", "") or ""),
-                ],
-            )
-            _lead, _tail = _UNBACKED_SAID.get(lang) or _UNBACKED_SAID["en"]
-            _es = lang == "es"
-            _named: List[str] = []
-            _fence = False
-            for _i in range(_at + 1, len(_lines)):
-                _l = _lines[_i]
-                if _l.lstrip().startswith("```"):
-                    _fence = not _fence
-                    continue
-                if _fence or not _l.strip() or _l.strip() == "---":
-                    continue
-                if _l.lstrip().startswith("#"):
-                    break
-                _pieces = re.split(r"(?<=[.!?])(\s+)(?=[A-ZÁÉÍÓÚÑ¿¡`«])", _l)
-                for _j in range(0, len(_pieces), 2):
-                    _s = _pieces[_j]
-                    _miss = _unbacked_confirmation(_s, _corpus)
-                    if not _miss:
-                        continue
-                    _say = [
-                        f"`{_x}`"
-                        if _CODE_IDENT_RE.fullmatch(_x)
-                        else (f"«{_x}»" if _es else f"“{_x}”")
-                        for _x in _miss[:2]
-                    ]
-                    # "Sin verificar … de A ni de B"; "Lo que dice de A y de B".
-                    _t = (" ni de " if _es else " and of ").join(_say)
-                    _t_tail = (" y de " if _es else " and of ").join(_say)
-                    if _tail.format(t=_t_tail).strip() in _l:
-                        continue
-                    _bullet = re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", _s)
-                    _pre = _bullet.group(0) if _bullet else ""
-                    _head_m = _CONFIRMS_HEAD_RE.match(_s[len(_pre) :])
-                    if _head_m:
-                        _pieces[_j] = (
-                            _pre
-                            + _lead.format(t=_t)
-                            + _s[len(_pre) + _head_m.end() :]
-                        )
-                    else:
-                        _end = _s.rstrip()
-                        _pieces[_j] = (
-                            _end
-                            + ("" if _end.endswith((".", "!", "?")) else ".")
-                            + _tail.format(t=_t_tail)
-                        )
-                    _named += _miss[:2]
-                _lines[_i] = "".join(_pieces)
-            if not _named:
-                return outline
-            self._f._bump_turn_metric("evidence_hedged", len(_named))
-            self._f._log_debug(
-                "🤖 Outline: the evidence section presented as confirmed what no "
-                f"check this turn confirmed ({', '.join(_named[:4])}) — said "
-                "unverified"
             )
             return "\n".join(_lines)
         except Exception:
@@ -43823,9 +43497,6 @@ class AgenticOrchestrator:
                 self._f._answer_outline = self._lead_with_settled_answer(
                     self._f._answer_outline, _lang
                 )
-                self._f._answer_outline = self._hedge_unbacked_evidence(
-                    self._f._answer_outline, _lang
-                )
             except Exception as _e_ol:
                 self._f._log_debug(
                     f"🤖 Outline: step failed "
@@ -44617,20 +44288,6 @@ class AgenticOrchestrator:
                         _NO_CAUSE_LEADS.get(self._f._answer_language(question))
                         or _NO_CAUSE_LEADS["en"]
                     ).rstrip()
-                )
-            # A conclusion every claim of which the code confirmed opens the
-            # answer word for word (_settle_conclusion), the no-cause words
-            # in it where they were put: told only its heading, round 30's
-            # seventh answer opened with a conclusion of its own, which no
-            # check had read.
-            _head = _open_line.strip("#* ")
-            if (
-                _seed_from == "outline"
-                and getattr(self._f, "_conclusion_stood", False)
-                and _head in {_h["conclusion"] for _h in _SECTION_HEADINGS.values()}
-            ):
-                _lead = (
-                    _outline_section_text(self._f._answer_outline, _head) or _lead
                 )
             _workspace += (
                 _shelved + "\n\n[WORKSPACE NOTE — not part of your answer]\n"
@@ -73544,6 +73201,7 @@ class InletOrchestrator:
                 "glued_rules": 0,
                 "annotations": 0,
                 "outlet_notes": 0,
+                "sections": 0,
             }
             _touched = 0
             for _m in messages or []:
@@ -73567,6 +73225,11 @@ class InletOrchestrator:
                     f"{_scrubbed['glued_rules']} rule(s) unglued, "
                     f"{_scrubbed['outlet_notes']} plugin note(s), "
                     f"{_scrubbed['annotations']} ledger annotation(s) removed"
+                    + (
+                        f", {_scrubbed['sections']} section(s) written twice"
+                        if _scrubbed["sections"]
+                        else ""
+                    )
                 )
         except Exception as _e_scrub:
             self._f._log_debug(f"🧽 History: scrub skipped ({_e_scrub!r})")
@@ -79385,7 +79048,6 @@ class Filter:
         ("tests_shown_run", 0),
         ("tests_shown_failed", 0),
         ("conclusion_hedged", 0),
-        ("evidence_hedged", 0),
         ("answer_notes_scrubbed", 0),
         ("contradictions_symbol", 0),
         ("contradictions_subject", 0),
@@ -80807,7 +80469,7 @@ class Filter:
             self._serial_account_tally = (0, 0, 0)
             self._serial_unestablished = []
             self._conclusion_no_cause_lead = ""
-            self._conclusion_stood = False
+            self._answer_offered_headings = ()
             _lf = getattr(self, "_llm_failures_this_turn", None) or {}
             if _lf.get("count"):
                 self._log_debug(
@@ -82325,8 +81987,12 @@ class Filter:
             )
             if _last is None or not isinstance(_last.get("content"), str):
                 return
-            _new, _c = _scrub_history_answer(_last["content"], live=True)
-            _n = _c["notes"] + _c["echoes"] + _c["repeat"]
+            _new, _c = _scrub_history_answer(
+                _last["content"],
+                live=True,
+                offered=getattr(self, "_answer_offered_headings", None) or (),
+            )
+            _n = _c["notes"] + _c["echoes"] + _c["repeat"] + _c["sections"]
             if _n and _new.strip():
                 _last["content"] = _new
                 self._bump_turn_metric("answer_notes_scrubbed", _n)
@@ -82336,6 +82002,11 @@ class Filter:
             _what = (
                 f"{_c['notes']} note(s), {_c['echoes']} echoed directive(s)"
                 + (", a repeated cycle" if _c["repeat"] else "")
+                + (
+                    f", {_c['sections']} section(s) not offered or written twice"
+                    if _c["sections"]
+                    else ""
+                )
                 if _n
                 else "the repairs above"
             )
