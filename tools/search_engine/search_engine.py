@@ -774,6 +774,11 @@ class Tools:
         CRAWL4AI_PARALLEL_BATCHES: int = Field(default=3, ge=1, le=10)
         CRAWL4AI_MAX_TOKENS: int = Field(default=4000)
         CRAWL4AI_TOKEN_DECAY_ALPHA: float = Field(default=0.7, ge=0.0, le=2.0)
+        CRAWL4AI_FULL_BUDGET_PAGES: int = Field(
+            default=5,
+            ge=1,
+            description="Pages crawled together that share one rank in the token-budget decay: the first group gets the full CRAWL4AI_MAX_TOKENS each, the next group the second rank's budget, and so on. Search ranking is not reliable enough to bet everything on the first result, so the top pages are read in full before the budget decays.",
+        )
         CRAWL4AI_MIN_PAGE_TOKEN_BUDGET: int = Field(default=700, ge=0)
         CRAWL4AI_EXTERNAL_DOMAINS: bool = Field(default=False)
         CRAWL4AI_EXCLUDE_DOMAINS: str = Field(default="")
@@ -4020,28 +4025,46 @@ Now evaluate these URLs:
             sem = asyncio.Semaphore(max_parallel)
             batch_tasks = []
             batches = []
-            for i in range(0, len(uncached_urls), self.valves.CRAWL4AI_BATCH):
-                batch = uncached_urls[i : i + self.valves.CRAWL4AI_BATCH]
-                batch_index = len(batches)
-                budget = self._compute_token_budget(
-                    self.pages_crawled + batch_index + 1, max_tokens
-                )
-                batches.append((batch, batch_index, budget))
-                if budget is None:
+            # Token budget per page: pages already crawled in this search count
+            # one rank each; within this call, every CRAWL4AI_FULL_BUDGET_PAGES
+            # pages (in relevance order) share a rank, so the top group is read
+            # in full before the budget decays. CRAWL4AI_BATCH only sets how many
+            # pages are crawled in parallel. Pages whose budget falls below the
+            # minimum are not crawled.
+            group = self.valves.CRAWL4AI_FULL_BUDGET_PAGES
+            page_budgets: Dict[str, int] = {}
+            ranked_urls: List[str] = []
+            for position, url in enumerate(uncached_urls):
+                rank = self.pages_crawled + position // group + 1
+                page_budget = self._compute_token_budget(rank, max_tokens)
+                if page_budget is None:
+                    logger.debug(f"Skipping {url}: rank {rank} budget below minimum")
                     if __event_emitter__ and self.valves.MORE_STATUS:
                         await __event_emitter__(
                             {
                                 "type": "status",
                                 "data": {
-                                    "description": f"⏭️ Skipping batch {batch_index+1}: token budget below minimum.",
+                                    "description": f"⏭️ Skipping {url}: token budget for rank {rank} below minimum.",
                                     "done": False,
                                 },
                             }
                         )
-                    logger.debug(
-                        f"Skipping batch {batch_index}: token budget below minimum"
-                    )
                     continue
+                page_budgets[url] = page_budget
+                ranked_urls.append(url)
+
+            for i in range(0, len(ranked_urls), self.valves.CRAWL4AI_BATCH):
+                batch = ranked_urls[i : i + self.valves.CRAWL4AI_BATCH]
+                batch_index = len(batches)
+                budget = page_budgets[batch[0]]  # the largest in the batch
+                batches.append(
+                    (
+                        batch,
+                        batch_index,
+                        budget,
+                        {u.rstrip("/"): page_budgets[u] for u in batch},
+                    )
+                )
 
                 async def process_batch(
                     batch=batch, budget=budget, batch_index=batch_index
@@ -4051,16 +4074,17 @@ Now evaluate these URLs:
                         if len(batch) > 3:
                             urls_str += f" and {len(batch)-3} more"
                         if __event_emitter__ and self.valves.MORE_STATUS:
-                            if budget is not None:
-                                await __event_emitter__(
-                                    {
-                                        "type": "status",
-                                        "data": {
-                                            "description": f"Batch {batch_index+1}: up to {budget} tokens per page (base {max_tokens}, decayed by rank).",
-                                            "done": False,
-                                        },
-                                    }
-                                )
+                            smallest = page_budgets[batch[-1]]
+                            span = f"{budget}" if smallest == budget else f"{budget} to {smallest}"
+                            await __event_emitter__(
+                                {
+                                    "type": "status",
+                                    "data": {
+                                        "description": f"Batch {batch_index+1}: {span} tokens per page (base {max_tokens}, decayed by rank).",
+                                        "done": False,
+                                    },
+                                }
+                            )
                             await __event_emitter__(
                                 {
                                     "type": "status",
@@ -4305,7 +4329,7 @@ Now evaluate these URLs:
     ) -> int:
         total_tokens = 0
         pages_attempted = sum(
-            len(batch_urls) for batch_urls, _, budget in batches if budget is not None
+            len(entry[0]) for entry in batches if entry[2] is not None
         )
 
         filter_tasks = []
@@ -4389,7 +4413,7 @@ Now evaluate these URLs:
             await asyncio.gather(*filter_tasks, return_exceptions=True)
 
         if __event_emitter__ and self.valves.MORE_STATUS:
-            for batch_urls, batch_index, _ in batches:
+            for batch_urls, batch_index, *_ in batches:
                 tokens_batch = per_batch_tokens.get(batch_index, 0)
                 msg = (
                     f"Batch {batch_index+1} finished: Extracted {tokens_batch} tokens."
@@ -4405,7 +4429,7 @@ Now evaluate these URLs:
         self,
         page_data: dict,
         batch_idx: int,
-        batches: List[Tuple[List[str], int, Optional[int]]],
+        batches: List[tuple],
         source_url: str = "",
         return_batch_idx: bool = False,
     ) -> Tuple[list, int]:
@@ -4420,9 +4444,12 @@ Now evaluate these URLs:
         content_str = orjson.dumps(norm).decode("utf-8")
         tokens = await self._count_tokens(content_str)
 
-        # The budget allocated to this page's batch, decayed by its rank among
-        # all pages crawled in this call (see _compute_token_budget).
-        effective = batches[batch_idx][2]
+        # This page's budget (see _compute_token_budget and the batching in
+        # _crawl_urls_with_cache); entries without per-page budgets, or a URL
+        # changed by a redirect, fall back to the batch budget.
+        entry = batches[batch_idx]
+        page_budget = entry[3].get(source_url.rstrip("/")) if len(entry) > 3 else None
+        effective = page_budget or entry[2]
         if effective:
             if tokens > effective:
                 norm = self._fit_items_to_budget(norm, effective)
