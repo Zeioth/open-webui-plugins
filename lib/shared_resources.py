@@ -480,6 +480,15 @@ class LLMResult:
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
     truncated: bool = False
+    # What thinking left behind, for callers that asked for it: the size of
+    # the reasoning that came back apart from the answer (reasoning_content),
+    # and whether the
+    # answer itself had to be taken from the reasoning channel because no
+    # content arrived. A thinking call with reasoning_chars 0 was not
+    # honoured; one with answer_from_reasoning did not think apart from its
+    # answer (a grammar from the first token, or a scratchpad cut short).
+    reasoning_chars: int = 0
+    answer_from_reasoning: bool = False
 
 
 # 3.2.3 ── Helpers ───────────────────────────────────────────────────────────
@@ -793,12 +802,6 @@ def _build_request(
                 else:
                     payload["thinking"] = False
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
-            elif _think_on:
-                _logger.warning(
-                    "reasoning_effort cannot be honored on the completion "
-                    "endpoint (no chat template); the server's default "
-                    "governs. Use endpoint_type='chat'."
-                )
             else:
                 # /v1/completions applies no chat template, so neither
                 # `thinking` nor `chat_template_kwargs` has any effect —
@@ -815,14 +818,6 @@ def _build_request(
         for k, v in extra_body.items():
             if k == "options" and isinstance(v, dict) and isinstance(payload.get("options"), dict):
                 payload["options"].update(v)
-            elif (
-                k == "chat_template_kwargs"
-                and isinstance(v, dict)
-                and isinstance(payload.get(k), dict)
-            ):
-                # Merged per key, like "options": a caller's own template
-                # kwargs must not erase the thinking switch set above.
-                payload[k] = {**payload[k], **v}
             else:
                 payload[k] = v
 
@@ -830,10 +825,16 @@ def _build_request(
 
 
 def _parse_response(
-    *, backend: str, endpoint_type: str, data: Dict[str, Any]
+    *,
+    backend: str,
+    endpoint_type: str,
+    data: Dict[str, Any],
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Optional[str], Optional[int], Optional[int]]:
     """Extract (content, finish_reason, prompt_tokens, completion_tokens).
 
+    `stats`, when given, receives "reasoning_chars" and
+    "answer_from_reasoning" (see LLMResult); the tuple is unchanged.
     Raises LLMEmptyResponseError when no usable content is present.
     """
     if backend == "ollama":
@@ -865,10 +866,13 @@ def _parse_response(
     else:
         msg = choice0.get("message") or {}
         content = msg.get("content", "")
+        reasoning = msg.get("reasoning_content", "") or ""
+        if stats is not None:
+            stats["reasoning_chars"] = len(reasoning)
+            stats["answer_from_reasoning"] = bool(not content and reasoning)
         if not content:
             # Some reasoning models put the answer in reasoning_content when
             # content is empty — fall back to it rather than failing.
-            reasoning = msg.get("reasoning_content", "")
             if reasoning:
                 content = reasoning.strip()
             else:
@@ -882,6 +886,7 @@ async def _consume_stream(
     *,
     backend: str,
     endpoint_type: str,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Optional[str], Optional[int], Optional[int]]:
     """
     Consume a streaming LLM response line by line, accumulating content.
@@ -969,6 +974,9 @@ async def _consume_stream(
                 completion_tokens = usage.get("completion_tokens", completion_tokens)
 
     content = "".join(chunks)
+    if stats is not None:
+        stats["reasoning_chars"] = sum(len(_r) for _r in reasoning_chunks)
+        stats["answer_from_reasoning"] = bool(not content and reasoning_chunks)
     if not content and reasoning_chunks:
         # Mirror of the non-streaming rescue: some reasoning models put the
         # entire answer in reasoning_content — fall back to it rather than
@@ -1079,8 +1087,7 @@ async def call_llm(
         top_p: Optional nucleus-sampling value.
         extra_body: Extra keys merged into the outgoing JSON (last, so they
                     win). For Ollama, a nested "options" dict is merged into
-                    options rather than replacing it; a nested
-                    "chat_template_kwargs" dict is merged the same way. Use this for
+                    options rather than replacing it. Use this for
                     backend-specific knobs without editing this function.
         max_retries: Total attempts before giving up (default 3).
         base_delay: Base backoff seconds; actual delay is
@@ -1218,12 +1225,14 @@ async def call_llm(
                 # slot keeps generating to completion — the exact behaviour that
                 # left orphaned generations blocking the single --parallel 1
                 # slot.
+                _rstats: Dict[str, Any] = {}
                 try:
                     if stream:
                         content, finish_reason, ptok, ctok = await _consume_stream(
                             resp,
                             backend=resolved_backend,
                             endpoint_type=endpoint_type,
+                            stats=_rstats,
                         )
                     else:
                         data = await resp.json()
@@ -1231,6 +1240,7 @@ async def call_llm(
                             backend=resolved_backend,
                             endpoint_type=endpoint_type,
                             data=data,
+                            stats=_rstats,
                         )
                 except (asyncio.CancelledError, asyncio.TimeoutError):
                     resp.close()
@@ -1304,6 +1314,8 @@ async def call_llm(
                 prompt_tokens=ptok,
                 completion_tokens=ctok,
                 truncated=truncated,
+                reasoning_chars=int(_rstats.get("reasoning_chars", 0)),
+                answer_from_reasoning=bool(_rstats.get("answer_from_reasoning")),
             )
             return result if return_meta else result.content
 
