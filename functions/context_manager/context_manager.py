@@ -678,7 +678,9 @@ def _aligned_prelim_cap(valves: Any) -> int:
     reply, never under 8000."""
     return max(
         8000,
-        int(valves.context_window_tokens) - int(valves.response_reserve_tokens) - 16000,
+        int(valves.context_window_tokens)
+        - int(valves.response_reserve_tokens)
+        - 16000,
     )
 
 
@@ -749,7 +751,8 @@ def _accounts_clause(
     if rivals or eliminated:
         _n = len(rivals) + len(eliminated)
         return (
-            f"{_n} account{'' if _n == 1 else 's'} forged, " f"{len(rivals)} survived"
+            f"{_n} account{'' if _n == 1 else 's'} forged, "
+            f"{len(rivals)} survived"
         )
     if unestablished:
         _n = len(unestablished)
@@ -869,7 +872,6 @@ def _reader_system(filter_ref: Any, aligned_prefix: str, own: str) -> str:
     byte for byte.
     """
     return own if _reads_only_its_prompt(filter_ref) is False else aligned_prefix
-
 
 # A boundary the sections are grouped by, resolved to a horizontal rule
 # only where a group exists on both sides. A sentinel rather than the rule
@@ -1179,7 +1181,9 @@ _GAPS_WORDS: Dict[str, Dict[str, str]] = {
         "open": "{n} claim(s) were not settled against the code",
         "open_about": "{n} claim(s) about {names} were not settled against the code",
         "unop": "{n} claim(s) had nothing in the code to check them against",
-        "asked": ("the question names {names}, and this turn never read its code"),
+        "asked": (
+            "the question names {names}, and this turn never read its code"
+        ),
     },
     "es": {
         "none": (
@@ -1192,9 +1196,12 @@ _GAPS_WORDS: Dict[str, Dict[str, str]] = {
             "código"
         ),
         "unop": (
-            "{n} afirmación(es) no tenían nada en el código con qué " "comprobarlas"
+            "{n} afirmación(es) no tenían nada en el código con qué "
+            "comprobarlas"
         ),
-        "asked": ("la pregunta nombra {names}, y este turno no llegó a leer su código"),
+        "asked": (
+            "la pregunta nombra {names}, y este turno no llegó a leer su código"
+        ),
     },
 }
 # Round 17 cut a 140-char claim at 110 and the answer copied it, "…" and
@@ -1246,7 +1253,9 @@ def _states_tests_verdict(answer: str, say: str) -> bool:
         if _m.group(2).startswith(("fall", "fail"))
         else r"(?:no se ejecut\w*|never ran|not run|sin ejecutar)"
     )
-    return bool(re.search(rf"\b{_m.group(1)}\b\W+(?:[\w()]+\W+){{0,5}}?{_word}", _flat))
+    return bool(
+        re.search(rf"\b{_m.group(1)}\b\W+(?:[\w()]+\W+){{0,5}}?{_word}", _flat)
+    )
 
 
 # A test verdict stated in the present tense: "2 fallan", "1 de 4 falla",
@@ -1292,17 +1301,10 @@ def _stated_test_verdicts(answer: str) -> List[Tuple[str, int, str]]:
         if not re.search(r"\btests?\b", _s, re.I):
             continue
         _hits = [
-            (
-                _m.start(),
-                (
-                    ("all", 0)
-                    if _m.re is _STATED_TESTS_ALL_RE
-                    else (
-                        "fail" if _m.group(2).lower().startswith("fa") else "pass",
-                        int(_m.group(1)),
-                    )
-                ),
-            )
+            (_m.start(), ("all", 0) if _m.re is _STATED_TESTS_ALL_RE else (
+                "fail" if _m.group(2).lower().startswith("fa") else "pass",
+                int(_m.group(1)),
+            ))
             for _rx in (_STATED_TESTS_COUNT_RE, _STATED_TESTS_ALL_RE)
             for _m in _rx.finditer(_s)
         ]
@@ -1714,7 +1716,6 @@ def _tests_outcome_tail(lang: str, status: str, failed: int, total: int) -> str:
         + ": what they assert is unchecked."
     )
 
-
 # The proceed line on a turn that wrote no code, when the outline step's
 # own line only sent the reader to check code the turn had already read:
 # four of six answers in round 4 did ("Consult the call graph…", "Confirm
@@ -1989,7 +1990,9 @@ _LEDGER_ANNOTATION_RES: Tuple["re.Pattern[str]", ...] = (
         r"[ \t]\((?:cites unknown symbol\(s\)|asserts call relation\(s\) with "
         r"no edge): [^\n]{0,300}?— treat as unverified\)"
     ),
-    re.compile(r"(?m)^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)(?:(?:📖|⚗)[ \t]*)?✓✓[ \t]*"),
+    re.compile(
+        r"(?m)^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)(?:(?:📖|⚗)[ \t]*)?✓✓[ \t]*"
+    ),
 )
 
 
@@ -2637,7 +2640,9 @@ _FOOTER_MEMBER_USE_RE = re.compile(
 # A need that asks who calls something, who writes an attribute or where a
 # text occurs wants a broker answer, not a body (_route_need). Read in the
 # need's head (_NEED_PURPOSE_RE); GREP anywhere, since its literal is quoted.
-_NEED_GREP_RE = re.compile(r"\bgrep\b[^'\"`«]*['\"`«]([^'\"`»]{3,80})['\"`»]", re.I)
+_NEED_GREP_RE = re.compile(
+    r"\bgrep\b[^'\"`«]*['\"`«]([^'\"`»]{3,80})['\"`»]", re.I
+)
 _NEED_CALLERS_RE = re.compile(
     r"\b(?:callers?|call(?:er)?[- ]sites? (?:of|for)|call graph edges|who calls"
     r"|calls to|llamantes?|quién llama|que llaman? a)\b"
@@ -2742,9 +2747,7 @@ _NEVER_UPDATED_CLAIM_RES = (
     re.compile(
         r"`?(?P<name>"
         + _VARIABLE_NAME
-        + r")`?[^.;]{0,60}?\bnever\s+(?:been\s+)?"
-        + _NEVER_VERB
-        + r"(?:s|d|ed)?\b",
+        + r")`?[^.;]{0,60}?\bnever\s+(?:been\s+)?" + _NEVER_VERB + r"(?:s|d|ed)?\b",
         re.I,
     ),
     re.compile(
@@ -3743,7 +3746,9 @@ def _claim_terms(texts: List[str], own: str) -> List[str]:
             }
             for _part in re.findall(r"[A-Za-z_]\w+", _span):
                 if _part not in _skip and (
-                    _part in _dotted or "_" in _part or re.search(r"[a-z][A-Z]", _part)
+                    _part in _dotted
+                    or "_" in _part
+                    or re.search(r"[a-z][A-Z]", _part)
                 ):
                     _out[_part] = None
         for _lit in _quoted_literals(_t, 2, 40):
@@ -3848,11 +3853,9 @@ def _block_headers(tree: ast.Module, lines: List[str], line: int) -> List[int]:
                 and len(lines[_i - 1]) - len(lines[_i - 1].lstrip()) == _ind
             ][-_SECTION_HEADERS_MAX:]
             # ── The block of _s the line is in, and what opens it ──
-            _head = (
-                _code(_s.lineno, _code_before(_s.body[0].lineno))
-                if (isinstance(getattr(_s, "body", None), list) and _s.body)
-                else _code(_s.lineno, _s.lineno)
-            )
+            _head = _code(_s.lineno, _code_before(_s.body[0].lineno)) if (
+                isinstance(getattr(_s, "body", None), list) and _s.body
+            ) else _code(_s.lineno, _s.lineno)
             _parts: List[Tuple[List[ast.stmt], List[int]]] = []
             if isinstance(getattr(_s, "body", None), list) and _s.body:
                 _parts.append((_s.body, _head))
@@ -4163,7 +4166,9 @@ def _named_indexed_spans(
             # A nested class's member written from the class it is in.
             qid = _qualified_by_suffix(token, qualified)
             if not qid:
-                resolved = idx.get_qualified_names_for(token.split(".")[-1], project_id)
+                resolved = idx.get_qualified_names_for(
+                    token.split(".")[-1], project_id
+                )
                 qid = next(iter(resolved)) if len(resolved) == 1 else ""
         # get_qualified_names_for hands a name it does not know back as
         # itself, so a parameter or a word in backticks came out as a qid.
@@ -6945,12 +6950,8 @@ _LEADING_CALLED_BY_CLAIM_RE = re.compile(
 # and named two of the four callers.
 _RELATION_NOUN = r"(?:funci[oó]n(?:es)?|m[eé]todos?|c[oó]digo|clases?)"
 _RELATION_NOUNS = (
-    _RELATION_NOUN
-    + r"(?:\s*,\s*"
-    + _RELATION_NOUN
-    + r"|\s+[oyu]\s+"
-    + _RELATION_NOUN
-    + r")*"
+    _RELATION_NOUN + r"(?:\s*,\s*" + _RELATION_NOUN + r"|\s+[oyu]\s+"
+    + _RELATION_NOUN + r")*"
 )
 _CALLERS_QUESTION_RE = re.compile(
     r"\bqui[eé]n(?:es)?\s+(?:la\s+|lo\s+|le\s+|las\s+|los\s+)?(?:llaman?|usan?)\b"
@@ -7149,11 +7150,7 @@ _METRIC_INSERTS = {
 # remedy, or the reverse; the headline rate leaves it out rather than
 # counting it as either. The dispatch, the handler and the report all read
 # this one table.
-_OUTCOME_COMMANDS = (
-    ("/accept", "right"),
-    ("/reject", "wrong"),
-    ("/partial", "partial"),
-)
+_OUTCOME_COMMANDS = (("/accept", "right"), ("/reject", "wrong"), ("/partial", "partial"))
 _OUTCOME_VERDICTS = tuple(_verdict for _, _verdict in _OUTCOME_COMMANDS)
 
 # metric_outcomes.correct_rival when the label names no rival: the turn
@@ -20928,11 +20925,9 @@ def _anchor_lines(
             for _m in range(min(nums) - 3, max(nums) + 7)
             if _m in cited and cited[_m][0] == _label
         ],
-        (
-            sorted(_m for _m, (_l, _) in cited.items() if _l == _label)
-            if _size >= 15
-            else []
-        ),
+        sorted(_m for _m, (_l, _) in cited.items() if _l == _label)
+        if _size >= 15
+        else [],
     ):
         _run = _bare_run(_fr, [cited[_m][1] for _m in _span], once=len(_span) > 10)
         if _run:
@@ -20968,7 +20963,8 @@ def _quote_found(quote_key: str, body_key: str) -> bool:
     if quote_key in body_key:
         return True
     _frags = [
-        _f for _f in (_x.strip() for _x in _ELISION_RE.split(quote_key)) if len(_f) >= 4
+        _f for _f in (_x.strip() for _x in _ELISION_RE.split(quote_key))
+        if len(_f) >= 4
     ]
     if len(_frags) < 2 or max(len(_f) for _f in _frags) < 20:
         return False
@@ -22820,10 +22816,7 @@ _RELATION_NODE_CAP = 200
 # and B", "X calls A, B and C", "A and B call X" (and the Spanish forms).
 _CONJ_SYM = r"`?[A-Za-z_][\w.]*`?"
 _CONJ_LIST = (
-    _CONJ_SYM
-    + r"(?:\s*,\s*"
-    + _CONJ_SYM
-    + r")*,?\s+(?:and|y|&)\s+(?:also\s+)?"
+    _CONJ_SYM + r"(?:\s*,\s*" + _CONJ_SYM + r")*,?\s+(?:and|y|&)\s+(?:also\s+)?"
     + _CONJ_SYM
 )
 _CONJ_PASSIVE_RE = re.compile(
@@ -23103,11 +23096,8 @@ def _relation_edge_status(idx: Any, caller: str, callee: str, project_id: str) -
                 tail = e.dst.split(".")[-1]
                 if tail == callee_bare or (made and tail == made.split(".")[-1]):
                     _reach = _edge_reaches(
-                        idx,
-                        e.dst,
-                        callee if tail == callee_bare else made,
-                        project_id,
-                        sq,
+                        idx, e.dst, callee if tail == callee_bare else made,
+                        project_id, sq,
                     )
                     if _reach:
                         return "indirect"
@@ -24540,7 +24530,9 @@ class AgenticEvidenceLedger:
                         and _c.subject == claim.subject
                         and tuple(sorted(_c.valid_qids)) == _sig[1]
                         and _is_restatement(
-                            _restatement_signature(_c.text, _c.subject, _c.valid_qids),
+                            _restatement_signature(
+                                _c.text, _c.subject, _c.valid_qids
+                            ),
                             _mine,
                         )
                     ),
@@ -25881,8 +25873,8 @@ class AgenticEvidenceVerifier:
         "code but a conclusion drawn from it — a cause guessed at, a "
         '"must be either A or B", a prediction, an explanation of why '
         "something happens at run time — or a statement about this prompt "
-        'rather than the code ("X is not provided", "none of the '
-        'symbols shown does Y"): no line can settle it. It is reported '
+        "rather than the code (\"X is not provided\", \"none of the "
+        "symbols shown does Y\"): no line can settle it. It is reported "
         "apart and counts neither way; give no lines. A claim about what "
         "the code does, even one hard to settle, is not an inference.\n"
     )
@@ -26065,7 +26057,9 @@ class AgenticEvidenceVerifier:
             def _named(_text: str) -> List[Tuple[int, str]]:
                 _got: List[Tuple[int, str]] = []
                 for _m in _ASKED_NAME_RE.finditer(_text):
-                    for _raw in re.split(r"[\s(),]+", _m.group(1) or _m.group(2) or ""):
+                    for _raw in re.split(
+                        r"[\s(),]+", _m.group(1) or _m.group(2) or ""
+                    ):
                         _raw = _raw.strip(".:;'\"")
                         if _raw:
                             _got.append((_m.start(), _raw))
@@ -26081,7 +26075,9 @@ class AgenticEvidenceVerifier:
                     )
                     if _q and _q not in _said
                 ]
-                _kinds = {_raw: broker.classify(_raw, project_id) for _, _raw in _names}
+                _kinds = {
+                    _raw: broker.classify(_raw, project_id) for _, _raw in _names
+                }
                 # ── Step 1: the call sites of what is said to be called ──
                 _shape = _CLAIM_CALL_SHAPE_RE.search(_text)
                 if _shape:
@@ -26090,7 +26086,9 @@ class AgenticEvidenceVerifier:
                         for _pos, _raw in _names
                         if _kinds[_raw][1] == "body"
                     ]
-                    _before = [_q for _pos, _q in _callable if _pos < _shape.start()]
+                    _before = [
+                        _q for _pos, _q in _callable if _pos < _shape.start()
+                    ]
                     _target = (
                         _before[-1]
                         if _before
@@ -26196,7 +26194,9 @@ class AgenticEvidenceVerifier:
                 dropped.append(subject)
                 continue
             text = (
-                broker.expand_for_claims(subject, project_id, focus[subject], sources)
+                broker.expand_for_claims(
+                    subject, project_id, focus[subject], sources
+                )
                 if focus and focus.get(subject)
                 else broker.resolve("EXPAND", subject, project_id)
             )
@@ -26274,7 +26274,8 @@ class AgenticEvidenceVerifier:
                 _open = sum(
                     1
                     for _n in _idxs
-                    if (verdicts.get(_n) or ("indeterminate", ""))[0] == "indeterminate"
+                    if (verdicts.get(_n) or ("indeterminate", ""))[0]
+                    == "indeterminate"
                 )
                 self._f._bump_turn_metric(f"evidence_{_kind}_claims", len(_idxs))
                 self._f._bump_turn_metric(f"evidence_{_kind}_indeterminate", _open)
@@ -26377,28 +26378,20 @@ class AgenticEvidenceVerifier:
                 # Bare: outside the backticks, where the claim did not mark
                 # it as code.
                 _ticks = [_m.span() for _m in re.finditer(r"`[^`]*`", _tx)]
-                _cands = (
-                    [(_c, False) for _c in _marked]
-                    + [
-                        (
-                            _m.group(0),
-                            not any(_a <= _m.start() < _b for _a, _b in _ticks),
-                        )
-                        for _m in re.finditer(
-                            r"\b[A-Za-z_]\w*_\w+\b|\b[a-z]+[A-Z]\w+\b", _tx
-                        )
-                    ]
-                    + [
-                        # Then a class name written bare (not the head of a
-                        # dotted one, whose last part is what is searched):
-                        # after the rest, so it takes a place only when one is left.
-                        (
-                            _m.group(0),
-                            not any(_a <= _m.start() < _b for _a, _b in _ticks),
-                        )
-                        for _m in re.finditer(r"\b[A-Z]\w*[a-z][A-Z]\w*\b(?!\.\w)", _tx)
-                    ]
-                )
+                _cands = [(_c, False) for _c in _marked] + [
+                    (_m.group(0), not any(_a <= _m.start() < _b for _a, _b in _ticks))
+                    for _m in re.finditer(
+                        r"\b[A-Za-z_]\w*_\w+\b|\b[a-z]+[A-Z]\w+\b", _tx
+                    )
+                ] + [
+                    # Then a class name written bare (not the head of a
+                    # dotted one, whose last part is what is searched):
+                    # after the rest, so it takes a place only when one is left.
+                    (_m.group(0), not any(_a <= _m.start() < _b for _a, _b in _ticks))
+                    for _m in re.finditer(
+                        r"\b[A-Z]\w*[a-z][A-Z]\w*\b(?!\.\w)", _tx
+                    )
+                ]
                 for _c, _bare in _cands:
                     if _c in _ex:
                         continue
@@ -26407,14 +26400,18 @@ class AgenticEvidenceVerifier:
                         not _bare and _c in _quoted and bool(re.fullmatch(r"\w+", _c))
                     )
                     _c = _c.strip().rstrip("()")
-                    _tail = _c.rsplit(".", 1)[-1] if re.fullmatch(r"[\w.]+", _c) else _c
+                    _tail = _c.rsplit(".", 1)[-1] if re.fullmatch(
+                        r"[\w.]+", _c
+                    ) else _c
                     if len(_tail) < 4 or _tail in _own or _c in _own:
                         continue
                     if _tail in _taken:
                         continue
                     # A word, not a name: the body does not hold it, and
                     # no code of the project uses it.
-                    if _bare and not re.search(r"\b" + re.escape(_tail) + r"\b", whole):
+                    if _bare and not re.search(
+                        r"\b" + re.escape(_tail) + r"\b", whole
+                    ):
                         if _vocab is None:
                             try:
                                 _vocab = _broker.code_vocabulary(project_id)
@@ -26549,7 +26546,7 @@ class AgenticEvidenceVerifier:
                         _more = len(_vin) - 12
                         if _vs:
                             _out.append(
-                                f'«"{_term}"» — as a string in the code — '
+                                f"«\"{_term}\"» — as a string in the code — "
                                 f"occurs on {len(_vs)} line(s) in the project"
                                 + (
                                     " — search capped, not complete"
@@ -26729,7 +26726,6 @@ class AgenticEvidenceVerifier:
                 f"🤖 Evidence: {sum(len(_v) for _v in groups.values())} claim(s) "
                 f"judged in {len(_lots)} lots of at most {_JUDGE_LOT_CLAIMS}"
             )
-
         def _lot_bodies(_lot: Dict[str, List[int]]) -> Dict[str, str]:
             # A lot's subjects, every supporting text, and the body of any
             # other subject its claims name: "A reads X from B" is settled
@@ -26753,7 +26749,9 @@ class AgenticEvidenceVerifier:
                 await self._judge_once(claims, _lot, _lb, aligned_prefix, sources)
             )
         # For [JUDGE-TURN]: the first reading, then what the second changed.
-        _bump = getattr(self._f, "_bump_turn_metric", None) or (lambda *_a, **_k: None)
+        _bump = getattr(self._f, "_bump_turn_metric", None) or (
+            lambda *_a, **_k: None
+        )
         _judged = [_n for _s, _v in groups.items() if _s in bodies for _n in _v]
         _bump("judge_lots", len(_lots))
         _bump("judge_claims", len(_judged))
@@ -27066,11 +27064,9 @@ class AgenticEvidenceVerifier:
                     dropped += 1
                     out[n] = (
                         "indeterminate",
-                        (
-                            "its cited lines do not hold its anchor"
-                            if _how == "unanchored"
-                            else "quote not found in any body"
-                        ),
+                        "its cited lines do not hold its anchor"
+                        if _how == "unanchored"
+                        else "quote not found in any body",
                     )
                     continue
                 if _how == "lines":
@@ -27208,7 +27204,9 @@ class AgenticEvidenceVerifier:
                 f"other than the claim's own subject — cross-symbol "
                 f"readings, {elsewhere - _own_only} kept"
             )
-        _bump = getattr(self._f, "_bump_turn_metric", None) or (lambda *_a, **_k: None)
+        _bump = getattr(self._f, "_bump_turn_metric", None) or (
+            lambda *_a, **_k: None
+        )
         if _via_uses:
             _bump("judge_via_uses", _via_uses)
             self._f._log_debug(
@@ -27243,7 +27241,9 @@ class AgenticEvidenceVerifier:
         # description (call sites, search facts) is no zone's.
         _seen_ev = getattr(self._f, "_judge_evidence_this_turn", None)
         if isinstance(_seen_ev, set):
-            _seen_ev.update(_k for _k in _ev_bodies if _k and not re.search(r"\s", _k))
+            _seen_ev.update(
+                _k for _k in _ev_bodies if _k and not re.search(r"\s", _k)
+            )
         return out
 
     async def judge_texts(
@@ -27281,7 +27281,9 @@ class AgenticEvidenceVerifier:
             _held = set(
                 re.findall(r"### (?:Body|Definition) of ([\w.]+)", bodies_text)
             ) | set(re.findall(r"(?:def|class)\s+(\w+)", bodies_text))
-            _extra = self.supporting_texts([("", str(_t)) for _t in texts], _held, _pid)
+            _extra = self.supporting_texts(
+                [("", str(_t)) for _t in texts], _held, _pid
+            )
             if _extra:
                 bodies_text = (
                     bodies_text
@@ -27511,7 +27513,9 @@ class AgenticEvidenceVerifier:
 
             _out: List[str] = []
             for _a, _b in _conjoined_call_pairs(claim.text, _resolve):
-                _st = _relation_edge_status(_si, _a.rsplit(".", 1)[-1], _b, project_id)
+                _st = _relation_edge_status(
+                    _si, _a.rsplit(".", 1)[-1], _b, project_id
+                )
                 if _st != "direct":
                     _out.append(
                         f"{_a.rsplit('.', 1)[-1]} → {_b.rsplit('.', 1)[-1]} ({_st})"
@@ -27734,7 +27738,7 @@ class AgenticStaticVerifier:
         if _overturned:
             self._f._bump_turn_metric("never_updated_refuted", len(_overturned))
             await self._f._emit_status(
-                f'🤖 Verify · Popper: "never updated" refuted for '
+                f"🤖 Verify · Popper: \"never updated\" refuted for "
                 f"{', '.join(dict.fromkeys(_overturned))} — the body assigns it"
             )
         if _withheld:
@@ -29096,7 +29100,9 @@ class AgenticStaticVerifier:
         """
         kind = str(check.get("kind") or "")
         _ends = [str(check.get("src") or ""), str(check.get("dst") or "")]
-        if kind in ("calls", "called_by") and not _names_both_ends(claim.text, _ends):
+        if kind in ("calls", "called_by") and not _names_both_ends(
+            claim.text, _ends
+        ):
             # A relation between symbols the sentence does not both name is
             # some other claim's: it tells nothing about this one.
             _scope = EvidenceScope.MENTION
@@ -29402,7 +29408,9 @@ class AgenticTestabilityClassifier:
                 # Either branch of a conditional written in the callee's
                 # place may be the one called (_call_targets).
                 called |= {
-                    _f.id for _f in _call_targets(node.func) if isinstance(_f, ast.Name)
+                    _f.id
+                    for _f in _call_targets(node.func)
+                    if isinstance(_f, ast.Name)
                 }
         builtins = (
             set(dir(__builtins__))
@@ -31024,9 +31032,9 @@ _lift_test_cases()
 
         def _hooked(_f: ast.AST) -> bool:
             return any(
-                ast.unparse(_d.func if isinstance(_d, ast.Call) else _d).rsplit(".", 1)[
-                    -1
-                ]
+                ast.unparse(_d.func if isinstance(_d, ast.Call) else _d).rsplit(
+                    ".", 1
+                )[-1]
                 not in _plain
                 for _d in getattr(_f, "decorator_list", [])
             )
@@ -31177,7 +31185,8 @@ _lift_test_cases()
                     _c
                     for _c in _left
                     if not any(
-                        _d != _c and re.search(rf"\b{_d}\b", _cut[_c]) for _d in _left
+                        _d != _c and re.search(rf"\b{_d}\b", _cut[_c])
+                        for _d in _left
                     )
                 ]
                 _c = (_ready or _left)[0]
@@ -32893,7 +32902,9 @@ class AgenticPreplanner:
             # a `verify_static` step and `self._f._metacognitive_engine`,
             # neither of which exists, and the steps went to look for them.
             _on = (
-                getattr(getattr(self._f, "valves", None), "arbiter_framing_brief", "on")
+                getattr(
+                    getattr(self._f, "valves", None), "arbiter_framing_brief", "on"
+                )
                 == "on"
             )
             self._f._set_turn_metric("preplan_brief_facts", len(_facts) if _on else 0)
@@ -35191,9 +35202,9 @@ class AgenticToolBroker:
             _const = self._module_constant(sym, project_id)
             if _const:
                 return _const
-            return self._relocated(sym, project_id, focus=focus, sources=sources) or (
-                f"[EXPAND: symbol '{sym}' not found in the index]"
-            )
+            return self._relocated(
+                sym, project_id, focus=focus, sources=sources
+            ) or (f"[EXPAND: symbol '{sym}' not found in the index]")
         state = self._f._conversation_state_manager.get(project_id)
         block = None
         for bh in self._f._symbol_index.find_blocks(qid, project_id):
@@ -35209,7 +35220,9 @@ class AgenticToolBroker:
             _many = (
                 sorted(
                     _q
-                    for _q in self._f._symbol_index.get_all_qualified_names(project_id)
+                    for _q in self._f._symbol_index.get_all_qualified_names(
+                        project_id
+                    )
                     or ()
                     if _q.endswith("." + qid)
                 )
@@ -35279,9 +35292,7 @@ class AgenticToolBroker:
                     f"{_total} chars. {qid} is {_total // _cap}x the cap and "
                     f"CANNOT be reassembled by expanding it — do not ask for "
                     f"its body again, and do not guess its remaining "
-                    f"contents. Expand a NAMED member instead."
-                    + _hint
-                    + "]"
+                    f"contents. Expand a NAMED member instead." + _hint + "]"
                     + ("\n" + _past if _past else "")
                 )
             else:
@@ -35329,7 +35340,9 @@ class AgenticToolBroker:
             ):
                 return ""
             _skip: Set[str] = self.footer_seen
-            _skip |= set(getattr(self._f, "_definitions_in_shared_context", None) or ())
+            _skip |= set(
+                getattr(self._f, "_definitions_in_shared_context", None) or ()
+            )
             _skip.add(qid)
             _owner = ""
             try:
@@ -35653,10 +35666,8 @@ class AgenticToolBroker:
             if _key in _was:
                 _idx = _was[_key]
             else:
-                _py = (
-                    not _path
-                    or _path.endswith((".py", ".pyi"))
-                    or ("." not in _path.rsplit("/", 1)[-1])
+                _py = not _path or _path.endswith((".py", ".pyi")) or (
+                    "." not in _path.rsplit("/", 1)[-1]
                 )
                 _idx = _code_index(_src) if _py else None
             _now[_key] = _idx
@@ -35716,10 +35727,8 @@ class AgenticToolBroker:
                 _words = _was.get(_key)
                 if _words is None:
                     _path = str(getattr(_blk, "file_path", "") or "")
-                    _py = (
-                        not _path
-                        or _path.endswith((".py", ".pyi"))
-                        or ("." not in _path.rsplit("/", 1)[-1])
+                    _py = not _path or _path.endswith((".py", ".pyi")) or (
+                        "." not in _path.rsplit("/", 1)[-1]
                     )
                     _words = (_code_words(_src) if _py else None) or set(
                         re.findall(r"[A-Za-z_]\w*", _src)
@@ -37218,7 +37227,11 @@ class AgenticSynthesisComposer:
         if _claims:
             out.append(
                 "CLAIMS (✓ settled against code, ✗ refuted, ? not settled"
-                + ("; the refuted ones above are not repeated" if _listed else "")
+                + (
+                    "; the refuted ones above are not repeated"
+                    if _listed
+                    else ""
+                )
                 + ("; nor those read both ways" if _both else "")
                 + "):"
             )
@@ -37576,7 +37589,9 @@ class AgenticSynthesisComposer:
         # Code names in backticks, headings untouched: the line is what the
         # answer develops, so it is where the convention is shown.
         return "\n".join(
-            _l if _l.lstrip().startswith(("#", "```")) else _backtick_code_names(_l)
+            _l
+            if _l.lstrip().startswith(("#", "```"))
+            else _backtick_code_names(_l)
             for _l in _kept
         )
 
@@ -37892,7 +37907,9 @@ class AgenticSynthesisComposer:
                     ):
                         # Its ✓✓ here under ✗ in another step's list read
                         # as two findings; it is one, read both ways.
-                        lines.append(f"- ⇄ READ BOTH WAYS (see above): {c.text}")
+                        lines.append(
+                            f"- ⇄ READ BOTH WAYS (see above): {c.text}"
+                        )
                     elif c.verification == "refuted":
                         lines.append(
                             f"- {badge}✗ REFUTED: {c.text} "
@@ -37905,7 +37922,9 @@ class AgenticSynthesisComposer:
                         # this claim only when the claim is the test's own;
                         # otherwise it shows the subject, or a symbol the
                         # claim cites, runs (EvidenceScope).
-                        _ran = EvidenceTriangulation.execution_scope(c.observations)
+                        _ran = EvidenceTriangulation.execution_scope(
+                            c.observations
+                        )
                         _dyn = {
                             EvidenceScope.PROPOSITION: " ⚗ (dynamically verified)",
                             EvidenceScope.SUBJECT: (
@@ -39340,7 +39359,8 @@ class AgenticOrchestrator:
                 if not _text or _text.lstrip().startswith("["):
                     continue
                 if _n in _small_classes and (
-                    len(_text) > 6000 or any(_m.startswith(_n + ".") for _m in _names)
+                    len(_text) > 6000
+                    or any(_m.startswith(_n + ".") for _m in _names)
                 ):
                     continue
                 if _used + len(_text) > _cap and _parts:
@@ -39362,7 +39382,8 @@ class AgenticOrchestrator:
                 "signatures they hold, and do not invent one they lack. "
                 "Print each function you change whole, as it reads after "
                 "the change; do not reprint one you leave as it is, and "
-                "never shorten one with `...`.\n\n" + "\n\n".join(_parts)
+                "never shorten one with `...`.\n\n"
+                + "\n\n".join(_parts)
             )
         except Exception as _e:
             self._f._log_debug(f"🧩 Answer code bodies skipped ({_e!r})")
@@ -39771,9 +39792,9 @@ class AgenticOrchestrator:
                 if not _unrun:
                     return outline
                 _outcome = ("unrun", len(_unrun), len(_written))
-                _why = _tests_unrun_why(str((ran or {}).get("reason", "") or ""), lang)[
-                    :100
-                ]
+                _why = _tests_unrun_why(
+                    str((ran or {}).get("reason", "") or ""), lang
+                )[:100]
                 _say = (
                     f"De los {len(_written)} test(s) escritos en este turno, "
                     f"{len(_unrun)} no se ejecutaron"
@@ -39911,7 +39932,9 @@ class AgenticOrchestrator:
                 return None
             _text = _outline_section_text(
                 self._f._answer_outline,
-                (_SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"])["conclusion"],
+                (_SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"])[
+                    "conclusion"
+                ],
             )
             if not _text:
                 return None
@@ -40066,7 +40089,9 @@ class AgenticOrchestrator:
                     question=" ".join(str(question or "").split())[:600],
                     conclusion=text,
                     verdicts="\n".join(_rows),
-                    langname={"es": "Spanish", "en": "English"}.get(lang, "English"),
+                    langname={"es": "Spanish", "en": "English"}.get(
+                        lang, "English"
+                    ),
                 )
                 + _CONCLUSION_REWRITE_CLOSE,
                 system_prompt=(
@@ -40130,7 +40155,8 @@ class AgenticOrchestrator:
                 if not _v["refuted"] and not _v["open"]:
                     self._f._log_debug(
                         "🤖 Outline: the conclusion stands — every claim it "
-                        "makes held" + (f", after {_pass} rewrite(s)" if _pass else "")
+                        "makes held"
+                        + (f", after {_pass} rewrite(s)" if _pass else "")
                     )
                     break
                 if _pass == _CONCLUSION_REWRITES_MAX:
@@ -40357,16 +40383,23 @@ class AgenticOrchestrator:
             self._f._log_debug(
                 f"🔤 Outline names: {_checked} checked"
                 + (
-                    " · corrected " + ", ".join(f"{_a} → {_b}" for _a, _b in _fixes[:4])
+                    " · corrected "
+                    + ", ".join(f"{_a} → {_b}" for _a, _b in _fixes[:4])
                     if _fixes
                     else ""
                 )
                 + (f" · {len(_proposed)} proposed" if _proposed else "")
-                + (f" · not in the code: {', '.join(_unknown[:4])}" if _unknown else "")
+                + (
+                    f" · not in the code: {', '.join(_unknown[:4])}"
+                    if _unknown
+                    else ""
+                )
             )
             return "\n".join(_lines)
         except Exception as _e:
-            self._f._log_debug(f"🔤 Outline names: not checked ({type(_e).__name__})")
+            self._f._log_debug(
+                f"🔤 Outline names: not checked ({type(_e).__name__})"
+            )
             return outline
 
     def _asked_subjects(self, question: str, project_id: str) -> Dict[str, List[str]]:
@@ -41219,7 +41252,8 @@ class AgenticOrchestrator:
             _h = max(n_held, int(_m.get("reinforce_held", 0) or 0))
             self._f._measured_reinforcement = (
                 f"{_t} claim{'' if _t == 1 else 's'} re-tested, "
-                f"{_r} refuted" + (f", {_h} held on too small a sample" if _h else "")
+                f"{_r} refuted"
+                + (f", {_h} held on too small a sample" if _h else "")
             )
         if n_tested:
             await self._f._emit_status(
@@ -43793,7 +43827,9 @@ class AgenticOrchestrator:
             }
             _tprobe = _tri.get("probe") or {}
             for _pk in ("discrepancies", "resolved", "sides_judge", "sides_graph"):
-                self._f._set_turn_metric(f"probe_{_pk}", int(_tprobe.get(_pk, 0) or 0))
+                self._f._set_turn_metric(
+                    f"probe_{_pk}", int(_tprobe.get(_pk, 0) or 0)
+                )
             _tloo = self._f._turn_triangulation["loo"]
             self._f._set_turn_metric(
                 "cal_loo_agree", sum(int(_c[0]) for _c in _tloo.values())
@@ -44305,7 +44341,8 @@ class AgenticOrchestrator:
                     # straight under the last bracket line, "---" turns that
                     # line into a heading, and three answers of round 5 came
                     # back with their confidence line in heading size.
-                    + _t_line.rstrip() + "\n\n---"
+                    + _t_line.rstrip()
+                    + "\n\n---"
                     # ONCE, and said after the block, where it breaks: on a
                     # 7,338-character answer the block came back twice, the
                     # second copy rewritten from memory. Past a certain
@@ -46984,9 +47021,7 @@ class CommandRouter:
             )
         return (float(_row[0]), int(_row[1] or 0), str(_row[2] or "")), _rest, ""
 
-    def _turn_rivals(
-        self, project_id: str, turn_started: float
-    ) -> List[Dict[str, Any]]:
+    def _turn_rivals(self, project_id: str, turn_started: float) -> List[Dict[str, Any]]:
         """
         Every rival a turn's competitions forged, numbered H1…Hn.
 
@@ -47053,11 +47088,7 @@ class CommandRouter:
                     "analysis_head": str(_r[9] or ""),
                     "belt_standing": str(_r[10] or ""),
                     "belt_note": str(_r[11] or ""),
-                    "refuted_by": (
-                        int(_r[12] or 0),
-                        int(_r[13] or 0),
-                        int(_r[14] or 0),
-                    ),
+                    "refuted_by": (int(_r[12] or 0), int(_r[13] or 0), int(_r[14] or 0)),
                     "bayes_posterior": (None if _r[15] is None else float(_r[15])),
                     "bayes_rank": int(_r[16] or 0),
                     "bayes_p_none": (None if _r[17] is None else float(_r[17])),
@@ -47101,10 +47132,13 @@ class CommandRouter:
         if _g or _c or _j:
             _line += f"\n  refuted by: graph {_g} · contract {_c} · judge {_j}"
         if rival.get("belt_standing"):
-            _line += f"\n  ◐ belt: {rival['belt_standing'].replace('_', ' ')}" + (
-                f" — {_clip_words(rival['belt_note'], 200)}"
-                if rival.get("belt_note")
-                else ""
+            _line += (
+                f"\n  ◐ belt: {rival['belt_standing'].replace('_', ' ')}"
+                + (
+                    f" — {_clip_words(rival['belt_note'], 200)}"
+                    if rival.get("belt_note")
+                    else ""
+                )
             )
         # ── Step 4: the Bayesian shadow, only once the turn is labelled ──
         if reveal_bayes and rival.get("bayes_posterior") is not None:
@@ -47115,9 +47149,7 @@ class CommandRouter:
         return _line
 
     @staticmethod
-    def _bayes_pick(
-        rivals: List[Dict[str, Any]],
-    ) -> Tuple[Optional[int], Optional[float]]:
+    def _bayes_pick(rivals: List[Dict[str, Any]]) -> Tuple[Optional[int], Optional[float]]:
         """The rival the Bayesian shadow would have chosen in one competition.
 
         The rank-1 rival, unless "none of them" has the higher posterior.
@@ -47721,7 +47753,11 @@ class CommandRouter:
         ).fetchall()
         return [
             {
-                "arm": ("(turn row purged)" if _r[1] else (_r[0] or "(before arms)")),
+                "arm": (
+                    "(turn row purged)"
+                    if _r[1]
+                    else (_r[0] or "(before arms)")
+                ),
                 "turn": (_r[2], float(_r[3])),
                 "status": str(_r[4] or ""),
                 "cause": str(_r[5] or ""),
@@ -47783,9 +47819,7 @@ class CommandRouter:
             _a["competitions"] = len(_turns.get(_arm, ()))
         return _out
 
-    def _render_forge_section(
-        self, project_id: Optional[str], wanted: Set[str]
-    ) -> List[str]:
+    def _render_forge_section(self, project_id: Optional[str], wanted: Set[str]) -> List[str]:
         """The forge's coherence table for /outcomes, or [] when nothing ran."""
         try:
             _rows = self._forge_rows(project_id)
@@ -48064,11 +48098,7 @@ class CommandRouter:
                 _p_correct = _p_none
             else:
                 _p_correct = next(
-                    (
-                        _r["bayes_posterior"]
-                        for _r in _ranked
-                        if _r["h"] == int(_correct)
-                    ),
+                    (_r["bayes_posterior"] for _r in _ranked if _r["h"] == int(_correct)),
                     None,
                 )
             # ── the same competition at other values of d ──
@@ -48181,9 +48211,7 @@ class CommandRouter:
             }
         return _out
 
-    def _render_bayes_section(
-        self, project_id: Optional[str], wanted: Set[str]
-    ) -> List[str]:
+    def _render_bayes_section(self, project_id: Optional[str], wanted: Set[str]) -> List[str]:
         """The Layer 1 versus Bayes table for /outcomes, or [] with nothing to compare."""
         try:
             _rows, _skipped = self._bayes_comparison(project_id, wanted)
@@ -48218,9 +48246,7 @@ class CommandRouter:
             )
         _lines.append(
             "Right by d: "
-            + " · ".join(
-                f"d={_d}: {_s['by_d'][_d]}/{_s['n']}" for _d in _BAYES_SENSITIVITY_D
-            )
+            + " · ".join(f"d={_d}: {_s['by_d'][_d]}/{_s['n']}" for _d in _BAYES_SENSITIVITY_D)
             + ". A verdict that flips with d is not robust."
         )
         if _s["split"]:
@@ -48328,8 +48354,12 @@ class CommandRouter:
                 _rate = "—"
             if _decided < _OUTCOME_MIN_PER_ARM:
                 _thin.append(_arm)
-            _ranked = f"{_a['ranked_hits']}/{_a['ranked']}" if _a["ranked"] else "—"
-            _per_tok = f"{_a['tokens'] / _a['right']:,.0f}" if _a["right"] else "—"
+            _ranked = (
+                f"{_a['ranked_hits']}/{_a['ranked']}" if _a["ranked"] else "—"
+            )
+            _per_tok = (
+                f"{_a['tokens'] / _a['right']:,.0f}" if _a["right"] else "—"
+            )
             # Untimed turns are charged the timed ones' mean rather than
             # nothing, which would make missing measurements look cheap.
             _per_s = (
@@ -52206,7 +52236,9 @@ class CodeBlockManager:
             def visit_Call(self, node: ast.Call):
                 # ── Attribute the call to the innermost enclosing function ──
                 if self._func_stack:
-                    caller_qid, caller_name, assigned_vars, _here = self._func_stack[-1]
+                    caller_qid, caller_name, assigned_vars, _here = self._func_stack[
+                        -1
+                    ]
                     if caller_name in all_names:
                         # One callee, or one per branch of a conditional.
                         _callees = [
@@ -53388,7 +53420,9 @@ def _framing_propositions(text: str) -> List[str]:
     """
     try:
         _text = str(text or "")
-        _code = re.compile(r"[\w.]*(?:_|\.)[\w.]*|[A-Z][a-z0-9]+[A-Z]\w*", re.ASCII)
+        _code = re.compile(
+            r"[\w.]*(?:_|\.)[\w.]*|[A-Z][a-z0-9]+[A-Z]\w*", re.ASCII
+        )
         _props: List[str] = []
         for _m in list(_PROSE_CODE_NAME_RE.finditer(_text)) + list(
             re.finditer(r"`([A-Za-z_][\w.]*)`", _text)
@@ -53474,8 +53508,6 @@ def _drop_project_imports(stmts: List[ast.stmt]) -> int:
                         _kept = [ast.Pass()]
                     setattr(_node, _field, _kept)
     return _gone
-
-
 _NEAR_MISS_MAX_EDITS = 2
 _IDENT_POOL_CACHE: Dict[Tuple[str, int, int], Set[str]] = {}
 
@@ -53540,27 +53572,24 @@ def _answer_name_grounding(
         _raw = str(text or "")
         _fenced = " ".join(re.findall(r"```.*?(?:```|$)", _raw, flags=re.S))
         _text = re.sub(r"```.*?(?:```|$)", " ", _raw, flags=re.S)
-        _occ: List[Tuple[str, int]] = (
-            [
-                (_m.group(1).strip("."), _m.start(1))
-                for _m in _PROSE_CODE_NAME_RE.finditer(_text)
-            ]
-            + [
-                (_m.group(1).strip("."), _m.start())
-                for _m in re.finditer(r"`([A-Za-z_][\w.]*)`", _text)
-            ]
-            + [
-                # The name a code span opens with: `name_corrections: Dict[...]`,
-                # `_cache[key] = …`. Round 9's design answer proposed its field
-                # only in that shape, and it was reported as not in the code.
-                (_m.group(1).strip("."), _m.start())
-                for _m in re.finditer(r"`([A-Za-z_][\w.]*)(?=[(\[:=, ])", _text)
-            ]
-        )
+        _occ: List[Tuple[str, int]] = [
+            (_m.group(1).strip("."), _m.start(1))
+            for _m in _PROSE_CODE_NAME_RE.finditer(_text)
+        ] + [
+            (_m.group(1).strip("."), _m.start())
+            for _m in re.finditer(r"`([A-Za-z_][\w.]*)`", _text)
+        ] + [
+            # The name a code span opens with: `name_corrections: Dict[...]`,
+            # `_cache[key] = …`. Round 9's design answer proposed its field
+            # only in that shape, and it was reported as not in the code.
+            (_m.group(1).strip("."), _m.start())
+            for _m in re.finditer(r"`([A-Za-z_][\w.]*)(?=[(\[:=, ])", _text)
+        ]
         _occ = [
             (_n, _s)
             for _n, _s in _occ
-            if _n and not re.fullmatch(r"[a-z0-9]+(?:\.[a-z0-9]+)+", _n)
+            if _n
+            and not re.fullmatch(r"[a-z0-9]+(?:\.[a-z0-9]+)+", _n)
             # A string literal ("name_correction") is a value, not a name.
             and _text[_s - 1 : _s] not in ("'", '"')
             # The standard library, the builtins and unittest's API are not
@@ -53759,11 +53788,9 @@ class IndexExistenceObserver(ArbiterObserver):
         return [
             self._observation(
                 not _unknown,
-                (
-                    "named nowhere in the index or the code"
-                    if _unknown
-                    else "found in the index or the code"
-                ),
+                "named nowhere in the index or the code"
+                if _unknown
+                else "found in the index or the code",
             )
         ]
 
@@ -54423,8 +54450,7 @@ class MetacognitiveReasoningEngine:
             if hops:
                 _kws = sorted({_kw for *_, _kw in sites if _kw})
                 out.append(
-                    "Where "
-                    + ", ".join(f"`{_k}`" for _k in _kws)
+                    "Where " + ", ".join(f"`{_k}`" for _k in _kws)
                     + " is read — where the reference is handed on or run "
                     f"({len(hops)}):"
                 )
@@ -54521,7 +54547,9 @@ class MetacognitiveReasoningEngine:
                 if " " in item:
                     owner = "(name shared by several classes)"
                 else:
-                    owner = name.rsplit(".", 1)[0] if "." in name else "(module level)"
+                    owner = (
+                        name.rsplit(".", 1)[0] if "." in name else "(module level)"
+                    )
                 by_class.setdefault(owner, []).append(item)
             lines = [f"{head} ({len(items)}):"]
             for owner in sorted(by_class):
@@ -54633,7 +54661,8 @@ class MetacognitiveReasoningEngine:
             return None
         if (
             status != "direct"
-            and _relation_reading(idx, span, caller, callee, project_id)[0] == "confirm"
+            and _relation_reading(idx, span, caller, callee, project_id)[0]
+            == "confirm"
         ):
             return None
         return status == "direct"
@@ -56285,9 +56314,7 @@ class BayesianRanking:
         return _p0 * rivals / (1.0 - _p0)
 
     @staticmethod
-    def posterior(
-        log_evidence: List[float], none_weight: float
-    ) -> Tuple[List[float], float]:
+    def posterior(log_evidence: List[float], none_weight: float) -> Tuple[List[float], float]:
         """
         Posterior of each rival and of "none is right", from their evidence.
 
@@ -56384,7 +56411,9 @@ class ForgeFactTriangulation:
         }
 
     @classmethod
-    def graph_scope(cls, claim: str, verdict: Optional[bool] = None) -> EvidenceScope:
+    def graph_scope(
+        cls, claim: str, verdict: Optional[bool] = None
+    ) -> EvidenceScope:
         """
         What the graph's verdict on a consequence was about.
 
@@ -56411,20 +56440,26 @@ class ForgeFactTriangulation:
             return EvidenceScope.PROPOSITION
         _rest, _rels = cls._relations(_text)
         if _rels and not any(cls._CALL_VERB_RE.search(_r[0]) for _r in _rels):
-            return EvidenceScope.COMPONENT if verdict is True else EvidenceScope.MENTION
+            return (
+                EvidenceScope.COMPONENT if verdict is True else EvidenceScope.MENTION
+            )
         _pairs = {
             (_a.rsplit(".", 1)[-1], _b.rsplit(".", 1)[-1]) for _s, _a, _b, _n in _rels
         }
         if len(_pairs) != 1:
             return EvidenceScope.COMPONENT
         _ends = set(next(iter(_pairs)))
-        _others = [_n for _n in cls._names(_text) if _n.rsplit(".", 1)[-1] not in _ends]
+        _others = [
+            _n for _n in cls._names(_text) if _n.rsplit(".", 1)[-1] not in _ends
+        ]
         _condition = not _states_only_the_call(_rest, list(_ends))
         if not _others and not _condition:
             return EvidenceScope.PROPOSITION
         if _rels[0][3] and _condition:
             return (
-                EvidenceScope.PROPOSITION if verdict is True else EvidenceScope.MENTION
+                EvidenceScope.PROPOSITION
+                if verdict is True
+                else EvidenceScope.MENTION
             )
         return EvidenceScope.COMPONENT
 
@@ -56461,7 +56496,9 @@ class ForgeFactTriangulation:
             ),
             verdict=verdict,
             regime=(
-                EpistemicRegime.POPPERIAN_FALSIFICATION if verdict is not None else None
+                EpistemicRegime.POPPERIAN_FALSIFICATION
+                if verdict is not None
+                else None
             ),
         )
 
@@ -56550,7 +56587,8 @@ class ForgeFactTriangulation:
         """A verdict Popper may act on: a static instrument backs it, which is
         deterministic where it decides, or two independent families do."""
         return ruling.verdict is not None and (
-            ruling.level >= 2 or EvidenceFamily.STATIC_ANALYSIS.value in ruling.families
+            ruling.level >= 2
+            or EvidenceFamily.STATIC_ANALYSIS.value in ruling.families
         )
 
     @classmethod
@@ -56843,7 +56881,6 @@ class ForgeFactTriangulation:
         ):
             return "dead", "falsified", False
         return _fv, _fc, _held
-
 
 class HypothesisForge:
     """Forge competing explanations, judge them, and remember the dead ones.
@@ -57768,10 +57805,8 @@ class HypothesisForge:
                 )
             _assump = list(getattr(self._f, "_preplanner_assumptions", []) or [])[:4]
             _assump_blk = ""
-            if (
-                _cycle == 1
-                and _assump
-                and not getattr(self._f, "_preplanner_assumptions_tested", False)
+            if _cycle == 1 and _assump and not getattr(
+                self._f, "_preplanner_assumptions_tested", False
             ):
                 # Once per turn, for the first hypothesis that takes them:
                 # the claim the pre-planner's status no longer makes.
@@ -58215,7 +58250,8 @@ class HypothesisForge:
                     "VERDICT: NOT ESTABLISHED — the results fit the "
                     "hypothesis, but none of them confirms the step its "
                     "cause rests on.\n"
-                    "VERDICT: REFUTED — a result contradicts that step." + _refuted_note
+                    "VERDICT: REFUTED — a result contradicts that step."
+                    + _refuted_note
                 )
                 try:
                     _an = await self._f._llm_orchestrator.call_llm(
@@ -59136,11 +59172,9 @@ class HypothesisForge:
                 _ruled_out(
                     _dossier.hypothesis,
                     _dossier.cause_of_death or _dossier.status,
-                    (
-                        _dossier.refuted_claims
-                        if _dossier.cause_of_death == "falsified"
-                        else []
-                    ),
+                    _dossier.refuted_claims
+                    if _dossier.cause_of_death == "falsified"
+                    else [],
                 )
             )
         if _collision_count:
@@ -60475,7 +60509,11 @@ class HypothesisForge:
                         int(d.refuted_by_graph),
                         int(d.refuted_by_contract),
                         int(d.refuted_by_judge),
-                        (float(d.bayes_posterior) if d.bayes_posterior >= 0 else None),
+                        (
+                            float(d.bayes_posterior)
+                            if d.bayes_posterior >= 0
+                            else None
+                        ),
                         int(d.bayes_rank),
                         float(d.bayes_p_none) if d.bayes_p_none >= 0 else None,
                     ),
@@ -66633,7 +66671,9 @@ class SystemPromptBuilder:
                         selected.append(
                             (
                                 prio,
-                                self._f._tokens.truncate_text_to_tokens(text, avail - 8)
+                                self._f._tokens.truncate_text_to_tokens(
+                                    text, avail - 8
+                                )
                                 + "\n[truncated]",
                             )
                         )
@@ -68420,7 +68460,9 @@ class MessageAssembler:
                 + (
                     f"{_info['kept']} of {_info['bodies']} Block B bodies kept, "
                     f"{len(_gone)} left out before fitting ({_info['chars']} "
-                    f"chars): " + ", ".join(_gone[:8]) + ("…" if len(_gone) > 8 else "")
+                    f"chars): "
+                    + ", ".join(_gone[:8])
+                    + ("…" if len(_gone) > 8 else "")
                     if _gone
                     else f"no body to leave out ({_info['reason'] or 'all used'})"
                 )
@@ -75368,7 +75410,7 @@ class Valves(BaseModel):
         default=True,
         description=(
             "Seed the symbols whose string literals hold text the question "
-            'quotes («…», "…", `…`, [TAG]): a log line or a reason the '
+            "quotes («…», \"…\", `…`, [TAG]): a log line or a reason the "
             "program printed leads to the code that prints it. A text more "
             "than three symbols print seeds nothing."
         ),
@@ -79357,7 +79399,9 @@ class Filter:
                     return 0
                 return len(_tok.encode(_text)) if _tok else len(_text) // 4
 
-            _key = hashlib.md5((block_a or "").encode("utf-8", "replace")).hexdigest()
+            _key = hashlib.md5(
+                (block_a or "").encode("utf-8", "replace")
+            ).hexdigest()
             _kept = getattr(self, "_block_a_tokens_kept", None) or ("", 0)
             if _kept[0] != _key:
                 _kept = (_key, _n(block_a or ""))
@@ -79398,7 +79442,8 @@ class Filter:
                 _cited.update(_qs)
                 if getattr(_c, "claim_kind", "") == "structural":
                     _structural.append(
-                        str(getattr(_c, "subject", "") or "") or (_qs[0] if _qs else "")
+                        str(getattr(_c, "subject", "") or "")
+                        or (_qs[0] if _qs else "")
                     )
             self._turn_use = {
                 "targets": _targets,
@@ -79505,11 +79550,9 @@ class Filter:
             _parts = [
                 _zone("map", "map", ", only there"),
                 _zone("Block B", "block_b", f", {_pres.get('block_b', 0)} bodies"),
-                (
-                    _zone("hub", "hub", f", {_pres.get('hub', 0)} bodies")
-                    if getattr(self.valves, "enable_hub_bodies_tier", False)
-                    else "hub off"
-                ),
+                _zone("hub", "hub", f", {_pres.get('hub', 0)} bodies")
+                if getattr(self.valves, "enable_hub_bodies_tier", False)
+                else "hub off",
                 f"plan targets {_c.get('targets', 0)} "
                 f"({_c.get('targets_map', 0)} only in the map)",
                 f"structural claims {_c.get('structural', 0)} "
@@ -79779,7 +79822,9 @@ class Filter:
             ),
         )
 
-    def _note_evidence_output(self, label: str, content: str, prompt: str = "") -> None:
+    def _note_evidence_output(
+        self, label: str, content: str, prompt: str = ""
+    ) -> None:
         """
         Keep what an investigating agent produced, for the answer prompt.
 
@@ -81774,9 +81819,7 @@ class Filter:
                 "llamacpp"
             ):
                 return
-            _mode = (
-                str(getattr(self.valves, "llm_thinking_mode", "auto")).strip().lower()
-            )
+            _mode = str(getattr(self.valves, "llm_thinking_mode", "auto")).strip().lower()
             _effort = (
                 str(getattr(self.valves, "llm_reasoning_effort", "low") or "")
                 .strip()
@@ -81821,7 +81864,9 @@ class Filter:
                     + (
                         "echoed text"
                         if not may_think
-                        else "carries the turn prefix" if _on_prefix else "switched off"
+                        else "carries the turn prefix"
+                        if _on_prefix
+                        else "switched off"
                     )
                 )
             )
@@ -81921,7 +81966,9 @@ class Filter:
             )
             _pid, _started = getattr(self, "_inlet_handoff_turn", ("", 0.0))
             if _started:
-                self._record_metric("turn_answer", (round(_elapsed, 3), _pid, _started))
+                self._record_metric(
+                    "turn_answer", (round(_elapsed, 3), _pid, _started)
+                )
             _answer, _question = "", ""
             _msgs = list((body or {}).get("messages") or [])
             for _msg in reversed(_msgs):
@@ -81963,8 +82010,7 @@ class Filter:
                 return
             self._inlet_handoff_ts = None
             _msgs = [
-                _m
-                for _m in list((body or {}).get("messages") or [])
+                _m for _m in list((body or {}).get("messages") or [])
                 if isinstance(_m, dict)
             ]
             _answer = ""
@@ -82426,7 +82472,9 @@ class Filter:
             if not getattr(self.valves, "agentic_run_shown_tests", True):
                 return
             _m = getattr(self, "_turn_metrics", None) or {}
-            if not int(_m.get("pipeline", 0) or 0) or int(_m.get("from_cache", 0) or 0):
+            if not int(_m.get("pipeline", 0) or 0) or int(
+                _m.get("from_cache", 0) or 0
+            ):
                 return
             _last = next(
                 (
@@ -82997,7 +83045,9 @@ class Filter:
                 None,
             )
             _text = (_last or {}).get("content") or ""
-            _heads = {_tbl["proceed"].casefold() for _tbl in _SECTION_HEADINGS.values()}
+            _heads = {
+                _tbl["proceed"].casefold() for _tbl in _SECTION_HEADINGS.values()
+            }
             _body, _in = [], False
             for _l in str(_text).split("\n"):
                 _h = _l.strip().strip("# *").strip().casefold()
