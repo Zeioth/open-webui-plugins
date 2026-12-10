@@ -21496,6 +21496,58 @@ class LLMOrchestrator:
         except Exception:
             pass
 
+    def _note_thinking_outcome(
+        self, result: Any, label: Optional[str], answer_chars: int
+    ) -> None:
+        """Say what a thinking call actually did, from what came back.
+        Three outcomes, told apart by the shared client's reasoning_chars
+        and answer_from_reasoning (an older client has neither: silent):
+        - reasoning apart from the answer: it thought — logged with sizes,
+          the cost the allowance and the turn time pay for;
+        - the answer taken from the reasoning channel: it did not think
+          apart from it — a JSON grammar the server applies from the first
+          token, or a scratchpad that ran out of max_tokens (truncated);
+        - no reasoning at all: the request was not honoured — the server's
+          template ignored chat_template_kwargs.
+        The last two are warned once per call family (cycle and round
+        numbers stripped), so a run says it once instead of per cycle.
+        Never raises.
+        """
+        try:
+            _chars = getattr(result, "reasoning_chars", None)
+            if _chars is None:
+                return
+            _name = label or "call"
+            if getattr(result, "answer_from_reasoning", False):
+                _why = (
+                    "the scratchpad ran out of max_tokens"
+                    if getattr(result, "truncated", False)
+                    else "a JSON grammar applied from the first token leaves "
+                    "no room to think before the object"
+                )
+                _issue = f"answer came back in the reasoning channel — {_why}"
+            elif not _chars:
+                _issue = (
+                    "no reasoning came back — the server did not honour "
+                    "chat_template_kwargs (template or build)"
+                )
+            else:
+                self._f._log_debug(
+                    f"🧠 {_name}: reasoned {_chars} chars, answered "
+                    f"{answer_chars} chars"
+                )
+                return
+            _family = re.sub(r"_[cr]\d+$", "", _name)
+            _seen = getattr(self._f, "_thinking_issues_logged", None)
+            if _seen is None:
+                _seen = self._f._thinking_issues_logged = set()
+            if (_family, _issue) in _seen:
+                return
+            _seen.add((_family, _issue))
+            logger.warning(f"[LLM] 🧠 {_name}: thinking asked for, {_issue}")
+        except Exception:
+            pass
+
     async def call_llm(
         self,
         prompt: str,
@@ -22180,6 +22232,8 @@ class LLMOrchestrator:
                     )
 
                     content = result.content if result else ""
+                    if enable_thinking and result is not None:
+                        self._note_thinking_outcome(result, label, len(content))
                     # Region: JSON-contract normalization, one owner for all
                     # consumers. An AST audit found SEVENTEEN call sites doing
                     # a strict json.loads on json_object responses — every
@@ -27352,7 +27406,11 @@ class AgenticEvidenceVerifier:
                 label=f"forge_{purpose}",
                 reasons_about_code=_reads_only_its_prompt(self._f),
                 response_format={"type": "json_object"},
-                enable_thinking=False,
+                # Rules on what neither the graph nor the contract check
+                # could decide. Its quote rule catches an invented span, not
+                # a real one that does not entail the claim — the step a
+                # scratchpad is for. Isolated, so thinking costs no prefill.
+                enable_thinking=True,
             )
         except Exception as _e:
             self._f._log_debug(f"🤖 Forge {purpose}: call failed ({_e!r})")
