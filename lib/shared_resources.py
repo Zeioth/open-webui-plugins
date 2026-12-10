@@ -698,6 +698,7 @@ def _build_request(
     top_p: Optional[float],
     extra_body: Optional[Dict[str, Any]],
     stream: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Build the (url, payload) for the resolved backend.
@@ -776,10 +777,28 @@ def _build_request(
             payload["stop"] = stop
         if response_format is not None:
             payload["response_format"] = response_format
-        if not enable_thinking and backend == "llamacpp":
+        # The effort rides with an explicit enable_thinking=True: Qwen4's
+        # template raises on an effort it cannot pair with the switch, and
+        # the server's own default (--chat-template-kwargs) may say False.
+        # Without an effort nothing is sent, as before, so a caller that
+        # never asked for thinking keeps whatever the server decides.
+        _think_on = bool(enable_thinking and reasoning_effort)
+        if (not enable_thinking or _think_on) and backend == "llamacpp":
             if endpoint_type == "chat":
-                payload["thinking"] = False
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
+                if _think_on:
+                    payload["chat_template_kwargs"] = {
+                        "enable_thinking": True,
+                        "reasoning_effort": reasoning_effort,
+                    }
+                else:
+                    payload["thinking"] = False
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif _think_on:
+                _logger.warning(
+                    "reasoning_effort cannot be honored on the completion "
+                    "endpoint (no chat template); the server's default "
+                    "governs. Use endpoint_type='chat'."
+                )
             else:
                 # /v1/completions applies no chat template, so neither
                 # `thinking` nor `chat_template_kwargs` has any effect —
@@ -796,6 +815,14 @@ def _build_request(
         for k, v in extra_body.items():
             if k == "options" and isinstance(v, dict) and isinstance(payload.get("options"), dict):
                 payload["options"].update(v)
+            elif (
+                k == "chat_template_kwargs"
+                and isinstance(v, dict)
+                and isinstance(payload.get(k), dict)
+            ):
+                # Merged per key, like "options": a caller's own template
+                # kwargs must not erase the thinking switch set above.
+                payload[k] = {**payload[k], **v}
             else:
                 payload[k] = v
 
@@ -966,6 +993,7 @@ async def call_llm(
     endpoint_type: str = "chat",
     response_format: Optional[Dict[str, Any]] = None,
     enable_thinking: bool = True,
+    reasoning_effort: Optional[str] = None,
     # --- new: backend + sampling controls ---
     backend: Optional[Literal["ollama", "llamacpp", "openai"]] = None,
     seed: Optional[int] = None,
@@ -1036,6 +1064,13 @@ async def call_llm(
                          is known to be llama.cpp; for Ollama {"think": false}
                          is used. They are never sent to a generic OpenAI
                          endpoint (which may reject unknown fields).
+        reasoning_effort: With enable_thinking=True, ask for thinking at
+                          this effort ('low', 'high', 'xhigh' on Qwen4). Sent
+                          only to llama.cpp chat, as chat_template_kwargs
+                          {"enable_thinking": true, "reasoning_effort": ...},
+                          so it overrides a server whose default is off.
+                          None (default): nothing is sent and the server
+                          decides, as before. Ignored by Ollama and OpenAI.
         backend: Force 'ollama' | 'llamacpp' | 'openai' instead of detecting it
                  from base_url / model prefix. The heuristic can misfire
                  (e.g. llama.cpp on :11434); set this when in doubt.
@@ -1044,7 +1079,8 @@ async def call_llm(
         top_p: Optional nucleus-sampling value.
         extra_body: Extra keys merged into the outgoing JSON (last, so they
                     win). For Ollama, a nested "options" dict is merged into
-                    options rather than replacing it. Use this for
+                    options rather than replacing it; a nested
+                    "chat_template_kwargs" dict is merged the same way. Use this for
                     backend-specific knobs without editing this function.
         max_retries: Total attempts before giving up (default 3).
         base_delay: Base backoff seconds; actual delay is
@@ -1132,6 +1168,7 @@ async def call_llm(
         top_p=top_p,
         extra_body=extra_body,
         stream=stream,
+        reasoning_effort=reasoning_effort,
     )
 
     start = time.monotonic()
