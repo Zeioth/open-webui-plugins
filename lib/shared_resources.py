@@ -489,11 +489,38 @@ class LLMResult:
     # answer (a grammar from the first token, or a scratchpad cut short).
     reasoning_chars: int = 0
     answer_from_reasoning: bool = False
+    # llama.cpp's prompt-cache counters for the call, from its `timings`:
+    # prompt tokens reused from the slot's cache (cache_n) and processed
+    # anew (prompt_n). A call that should have found its prefix cached and
+    # shows a large prompt_n beside a small cache_n paid its prefill again.
+    # None when the server does not report them (other backends, older
+    # builds).
+    cache_n: Optional[int] = None
+    prompt_n: Optional[int] = None
 
 
 # 3.2.3 ── Helpers ───────────────────────────────────────────────────────────
 _REDACT_KEYS = frozenset({"authorization", "api_key", "api_token", "token", "bearer", "key"})
 _TRUNCATION_REASONS = frozenset({"length", "max_tokens"})
+
+
+def _read_timings(event: Any, stats: Optional[Dict[str, Any]]) -> None:
+    """Copy llama.cpp's prompt-cache counters from `event` into `stats`.
+
+    llama.cpp closes a response with a `timings` object (the last streamed
+    chunk, or the whole non-streamed body) carrying `cache_n` and
+    `prompt_n`. Only non-negative integers are taken; anything else, or a
+    missing field, leaves `stats` as it was. Never raises.
+    """
+    if stats is None or not isinstance(event, dict):
+        return
+    _timings = event.get("timings")
+    if not isinstance(_timings, dict):
+        return
+    for _key in ("cache_n", "prompt_n"):
+        _value = _timings.get(_key)
+        if isinstance(_value, int) and not isinstance(_value, bool) and _value >= 0:
+            stats[_key] = _value
 
 
 def _describe_output_tail(text: str, lines_back: int = 20) -> str:
@@ -834,7 +861,8 @@ def _parse_response(
     """Extract (content, finish_reason, prompt_tokens, completion_tokens).
 
     `stats`, when given, receives "reasoning_chars" and
-    "answer_from_reasoning" (see LLMResult); the tuple is unchanged.
+    "answer_from_reasoning", and "cache_n" / "prompt_n" when the server
+    reports them (see LLMResult); the tuple is unchanged.
     Raises LLMEmptyResponseError when no usable content is present.
     """
     if backend == "ollama":
@@ -858,6 +886,7 @@ def _parse_response(
     usage = data.get("usage") or {}
     prompt_tokens = usage.get("prompt_tokens")
     completion_tokens = usage.get("completion_tokens")
+    _read_timings(data, stats)
 
     if endpoint_type == "completion":
         content = choice0.get("text", "")
@@ -972,6 +1001,7 @@ async def _consume_stream(
             if usage:
                 prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
                 completion_tokens = usage.get("completion_tokens", completion_tokens)
+            _read_timings(event, stats)
 
     content = "".join(chunks)
     if stats is not None:
@@ -1316,6 +1346,8 @@ async def call_llm(
                 truncated=truncated,
                 reasoning_chars=int(_rstats.get("reasoning_chars", 0)),
                 answer_from_reasoning=bool(_rstats.get("answer_from_reasoning")),
+                cache_n=_rstats.get("cache_n"),
+                prompt_n=_rstats.get("prompt_n"),
             )
             return result if return_meta else result.content
 
