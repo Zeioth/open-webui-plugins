@@ -256,6 +256,87 @@ except Exception:
 # answers; a scratchpad sampled that cold loops on itself. top_k 20 and
 # min_p 0 are the same in both presets and stay with the server.
 _THINKING_SAMPLER = {"temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0}
+# The sentence llama.cpp closes a thinking call's reasoning with when its
+# budget runs out, before the end-of-thinking tag, so the model answers from
+# what it has reasoned instead of being cut off mid-thought: Qwen's own
+# early-stop line from its thinking-budget reference. Sent with every budget
+# so a build that splices it into the answer can be told apart
+# (_strip_budget_message).
+_THINKING_BUDGET_MESSAGE = (
+    "\n\nConsidering the limited time by the user, I have to give the "
+    "solution based on the thinking directly now.\n"
+)
+# Room left in max_tokens for that sentence and the tag after the budget.
+_THINKING_BUDGET_MESSAGE_TOKENS = 64
+# What a thinking call may spend reasoning when neither its call site nor
+# llm_thinking_budget says: a thinking call never goes out without a cap.
+_THINKING_BUDGET_FALLBACK = 2048
+# Reasoning budgets the thinking call sites declare. Measured at effort
+# 'low' on 10 December (I-Mini, two turns): forge judge 412-2,801 tokens,
+# one of them running past 6,596 and answering nothing; forge analysis
+# 206-1,079, one at 3,990; outline 1,087-1,361; conclusion rewrite 254-495.
+# Each sits above the calls that ended on their own. At 'high' more of them
+# reach it, which is what a budget is for: the cost of a call is bounded,
+# and the call still answers.
+_THINK_BUDGET_FORGE_JUDGE = 3072
+_THINK_BUDGET_FORGE_ANALYSIS = 1536
+_THINK_BUDGET_OUTLINE = 2048
+_THINK_BUDGET_CONCLUSION_REWRITE = 768
+_BUDGET_SPLICE_RE = re.compile(
+    r"\s*" + re.escape(_THINKING_BUDGET_MESSAGE.strip()) + r"\s*(?:</think>\s*)?"
+)
+
+
+def _thinking_budget(declared: Optional[int], valves: Any) -> int:
+    """The reasoning budget a thinking call goes out with: the one its call
+    site declared, else llm_thinking_budget, else _THINKING_BUDGET_FALLBACK.
+    Always positive. Never raises.
+    """
+    for _v in (declared, getattr(valves, "llm_thinking_budget", None)):
+        try:
+            if _v is not None and int(_v) > 0:
+                return int(_v)
+        except (TypeError, ValueError):
+            continue
+    return _THINKING_BUDGET_FALLBACK
+
+
+def _thinking_budget_fields(budget: int) -> Dict[str, Any]:
+    """The request fields that cap a call's reasoning on llama.cpp, which
+    reads them from the body from build b9982 on: the budget under both
+    names the server accepts, and the sentence it closes an exhausted
+    budget with (_THINKING_BUDGET_MESSAGE). No effect while the server runs
+    with --reasoning-budget set at launch.
+    """
+    return {
+        "reasoning_budget_tokens": budget,
+        "thinking_budget_tokens": budget,
+        "reasoning_budget_message": _THINKING_BUDGET_MESSAGE,
+    }
+
+
+def _strip_budget_message(content: str) -> Tuple[str, int]:
+    """Remove the budget's closing sentence from an answer, with the tag a
+    server writes after it; returns the text and how many were removed.
+    The sentence belongs inside the reasoning, so in the answer it means a
+    build that keeps counting the budget after the thinking ended on its
+    own and splices it in once the whole output passes the budget (seen on
+    llama.cpp 19bc41d, 2026-11-21): mid-answer, and mid-object in a JSON
+    one. Replaced by one space inside the text, by nothing at its edges.
+    Never raises.
+    """
+    try:
+        _text = content or ""
+        _n = 0
+
+        def _sub(_m: "re.Match") -> str:
+            nonlocal _n
+            _n += 1
+            return "" if _m.start() == 0 or _m.end() == len(_text) else " "
+
+        return _BUDGET_SPLICE_RE.sub(_sub, _text), _n
+    except Exception:
+        return content, 0
 # A deadline call retries only failures that come early: the shared client
 # starts another attempt only while elapsed + backoff is inside this window,
 # a share of the caller's deadline with a floor that admits one retry.
@@ -678,7 +759,9 @@ def _aligned_prelim_cap(valves: Any) -> int:
     reply, never under 8000."""
     return max(
         8000,
-        int(valves.context_window_tokens) - int(valves.response_reserve_tokens) - 16000,
+        int(valves.context_window_tokens)
+        - int(valves.response_reserve_tokens)
+        - 16000,
     )
 
 
@@ -749,7 +832,8 @@ def _accounts_clause(
     if rivals or eliminated:
         _n = len(rivals) + len(eliminated)
         return (
-            f"{_n} account{'' if _n == 1 else 's'} forged, " f"{len(rivals)} survived"
+            f"{_n} account{'' if _n == 1 else 's'} forged, "
+            f"{len(rivals)} survived"
         )
     if unestablished:
         _n = len(unestablished)
@@ -869,7 +953,6 @@ def _reader_system(filter_ref: Any, aligned_prefix: str, own: str) -> str:
     byte for byte.
     """
     return own if _reads_only_its_prompt(filter_ref) is False else aligned_prefix
-
 
 # A boundary the sections are grouped by, resolved to a horizontal rule
 # only where a group exists on both sides. A sentinel rather than the rule
@@ -1179,7 +1262,13 @@ _GAPS_WORDS: Dict[str, Dict[str, str]] = {
         "open": "{n} claim(s) were not settled against the code",
         "open_about": "{n} claim(s) about {names} were not settled against the code",
         "unop": "{n} claim(s) had nothing in the code to check them against",
-        "asked": ("the question names {names}, and this turn never read its code"),
+        "asked": (
+            "the question names {names}, and this turn never read its code"
+        ),
+        "refuted": (
+            "the conclusion first proposed did not hold: the code refuted "
+            "{n} of its claims"
+        ),
     },
     "es": {
         "none": (
@@ -1192,9 +1281,16 @@ _GAPS_WORDS: Dict[str, Dict[str, str]] = {
             "código"
         ),
         "unop": (
-            "{n} afirmación(es) no tenían nada en el código con qué " "comprobarlas"
+            "{n} afirmación(es) no tenían nada en el código con qué "
+            "comprobarlas"
         ),
-        "asked": ("la pregunta nombra {names}, y este turno no llegó a leer su código"),
+        "asked": (
+            "la pregunta nombra {names}, y este turno no llegó a leer su código"
+        ),
+        "refuted": (
+            "la conclusión propuesta no se sostuvo: el código refutó {n} de "
+            "sus afirmaciones"
+        ),
     },
 }
 # Round 17 cut a 140-char claim at 110 and the answer copied it, "…" and
@@ -1246,7 +1342,9 @@ def _states_tests_verdict(answer: str, say: str) -> bool:
         if _m.group(2).startswith(("fall", "fail"))
         else r"(?:no se ejecut\w*|never ran|not run|sin ejecutar)"
     )
-    return bool(re.search(rf"\b{_m.group(1)}\b\W+(?:[\w()]+\W+){{0,5}}?{_word}", _flat))
+    return bool(
+        re.search(rf"\b{_m.group(1)}\b\W+(?:[\w()]+\W+){{0,5}}?{_word}", _flat)
+    )
 
 
 # A test verdict stated in the present tense: "2 fallan", "1 de 4 falla",
@@ -1292,17 +1390,10 @@ def _stated_test_verdicts(answer: str) -> List[Tuple[str, int, str]]:
         if not re.search(r"\btests?\b", _s, re.I):
             continue
         _hits = [
-            (
-                _m.start(),
-                (
-                    ("all", 0)
-                    if _m.re is _STATED_TESTS_ALL_RE
-                    else (
-                        "fail" if _m.group(2).lower().startswith("fa") else "pass",
-                        int(_m.group(1)),
-                    )
-                ),
-            )
+            (_m.start(), ("all", 0) if _m.re is _STATED_TESTS_ALL_RE else (
+                "fail" if _m.group(2).lower().startswith("fa") else "pass",
+                int(_m.group(1)),
+            ))
             for _rx in (_STATED_TESTS_COUNT_RE, _STATED_TESTS_ALL_RE)
             for _m in _rx.finditer(_s)
         ]
@@ -1714,7 +1805,6 @@ def _tests_outcome_tail(lang: str, status: str, failed: int, total: int) -> str:
         + ": what they assert is unchecked."
     )
 
-
 # The proceed line on a turn that wrote no code, when the outline step's
 # own line only sent the reader to check code the turn had already read:
 # four of six answers in round 4 did ("Consult the call graph…", "Confirm
@@ -1779,6 +1869,7 @@ def _gaps_outline_body(
     n_unoperationalizable: int,
     asked_unread: List[str],
     lang: str,
+    n_refuted: int = 0,
 ) -> str:
     """The gaps section's line, stated from what the ledger left open.
 
@@ -1822,6 +1913,16 @@ def _gaps_outline_body(
         _parts.append(_w["unop"].format(n=n_unoperationalizable))
     if asked_unread:
         _parts.append(_w["asked"].format(names=", ".join(asked_unread[:4])))
+    # A conclusion the code refuted is not "nothing left unverified": every
+    # claim was checked, and the one the answer opened with failed. Said
+    # first, since it is the line the reader most needs.
+    if n_refuted:
+        _parts.insert(
+            0,
+            (_w.get("refuted") or _GAPS_WORDS["en"]["refuted"]).format(
+                n=n_refuted
+            ),
+        )
     # ── Step 2: one sentence, or the explicit nothing ──
     if not _parts:
         return _w["none"]
@@ -1989,7 +2090,9 @@ _LEDGER_ANNOTATION_RES: Tuple["re.Pattern[str]", ...] = (
         r"[ \t]\((?:cites unknown symbol\(s\)|asserts call relation\(s\) with "
         r"no edge): [^\n]{0,300}?— treat as unverified\)"
     ),
-    re.compile(r"(?m)^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)(?:(?:📖|⚗)[ \t]*)?✓✓[ \t]*"),
+    re.compile(
+        r"(?m)^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)(?:(?:📖|⚗)[ \t]*)?✓✓[ \t]*"
+    ),
 )
 
 
@@ -2637,7 +2740,9 @@ _FOOTER_MEMBER_USE_RE = re.compile(
 # A need that asks who calls something, who writes an attribute or where a
 # text occurs wants a broker answer, not a body (_route_need). Read in the
 # need's head (_NEED_PURPOSE_RE); GREP anywhere, since its literal is quoted.
-_NEED_GREP_RE = re.compile(r"\bgrep\b[^'\"`«]*['\"`«]([^'\"`»]{3,80})['\"`»]", re.I)
+_NEED_GREP_RE = re.compile(
+    r"\bgrep\b[^'\"`«]*['\"`«]([^'\"`»]{3,80})['\"`»]", re.I
+)
 _NEED_CALLERS_RE = re.compile(
     r"\b(?:callers?|call(?:er)?[- ]sites? (?:of|for)|call graph edges|who calls"
     r"|calls to|llamantes?|quién llama|que llaman? a)\b"
@@ -2742,9 +2847,7 @@ _NEVER_UPDATED_CLAIM_RES = (
     re.compile(
         r"`?(?P<name>"
         + _VARIABLE_NAME
-        + r")`?[^.;]{0,60}?\bnever\s+(?:been\s+)?"
-        + _NEVER_VERB
-        + r"(?:s|d|ed)?\b",
+        + r")`?[^.;]{0,60}?\bnever\s+(?:been\s+)?" + _NEVER_VERB + r"(?:s|d|ed)?\b",
         re.I,
     ),
     re.compile(
@@ -3743,7 +3846,9 @@ def _claim_terms(texts: List[str], own: str) -> List[str]:
             }
             for _part in re.findall(r"[A-Za-z_]\w+", _span):
                 if _part not in _skip and (
-                    _part in _dotted or "_" in _part or re.search(r"[a-z][A-Z]", _part)
+                    _part in _dotted
+                    or "_" in _part
+                    or re.search(r"[a-z][A-Z]", _part)
                 ):
                     _out[_part] = None
         for _lit in _quoted_literals(_t, 2, 40):
@@ -3848,11 +3953,9 @@ def _block_headers(tree: ast.Module, lines: List[str], line: int) -> List[int]:
                 and len(lines[_i - 1]) - len(lines[_i - 1].lstrip()) == _ind
             ][-_SECTION_HEADERS_MAX:]
             # ── The block of _s the line is in, and what opens it ──
-            _head = (
-                _code(_s.lineno, _code_before(_s.body[0].lineno))
-                if (isinstance(getattr(_s, "body", None), list) and _s.body)
-                else _code(_s.lineno, _s.lineno)
-            )
+            _head = _code(_s.lineno, _code_before(_s.body[0].lineno)) if (
+                isinstance(getattr(_s, "body", None), list) and _s.body
+            ) else _code(_s.lineno, _s.lineno)
             _parts: List[Tuple[List[ast.stmt], List[int]]] = []
             if isinstance(getattr(_s, "body", None), list) and _s.body:
                 _parts.append((_s.body, _head))
@@ -4163,7 +4266,9 @@ def _named_indexed_spans(
             # A nested class's member written from the class it is in.
             qid = _qualified_by_suffix(token, qualified)
             if not qid:
-                resolved = idx.get_qualified_names_for(token.split(".")[-1], project_id)
+                resolved = idx.get_qualified_names_for(
+                    token.split(".")[-1], project_id
+                )
                 qid = next(iter(resolved)) if len(resolved) == 1 else ""
         # get_qualified_names_for hands a name it does not know back as
         # itself, so a parameter or a word in backticks came out as a qid.
@@ -6945,12 +7050,8 @@ _LEADING_CALLED_BY_CLAIM_RE = re.compile(
 # and named two of the four callers.
 _RELATION_NOUN = r"(?:funci[oó]n(?:es)?|m[eé]todos?|c[oó]digo|clases?)"
 _RELATION_NOUNS = (
-    _RELATION_NOUN
-    + r"(?:\s*,\s*"
-    + _RELATION_NOUN
-    + r"|\s+[oyu]\s+"
-    + _RELATION_NOUN
-    + r")*"
+    _RELATION_NOUN + r"(?:\s*,\s*" + _RELATION_NOUN + r"|\s+[oyu]\s+"
+    + _RELATION_NOUN + r")*"
 )
 _CALLERS_QUESTION_RE = re.compile(
     r"\bqui[eé]n(?:es)?\s+(?:la\s+|lo\s+|le\s+|las\s+|los\s+)?(?:llaman?|usan?)\b"
@@ -7036,6 +7137,74 @@ _NO_CAUSE_LEADS = {
     "es": "No se estableció la causa; lo que sigue es una candidata sin verificar: ",
     "en": "No cause was established; what follows is an unverified candidate: ",
 }
+# How many answers one project remembers, by hash, to put the plugin's own
+# version back in the history (_record_history_swap): an answer cut of the
+# preamble it wrote before its opening.
+_HISTORY_SWAPS_MAX = 8
+
+
+def _record_history_swap(pstate: Dict[str, Any], written: str, ack: str) -> bool:
+    """Remember that an answer the model wrote as `written` should read `ack`.
+
+    Keyed by the hash of what the model wrote, so any later history that
+    still carries it gets the plugin's version back (InletOrchestrator.
+    _restore_history_swaps). The oldest go first past _HISTORY_SWAPS_MAX.
+    Returns True when recorded. Never raises: False.
+    """
+    try:
+        if not (isinstance(written, str) and written.strip() and ack):
+            return False
+        if written == ack:
+            return False
+        _swaps = pstate.get("_history_swaps")
+        if not isinstance(_swaps, dict):
+            _swaps = {}
+        _swaps[hashlib.md5(written.encode()).hexdigest()[:16]] = ack
+        while len(_swaps) > _HISTORY_SWAPS_MAX:
+            _swaps.pop(next(iter(_swaps)))
+        pstate["_history_swaps"] = _swaps
+        return True
+    except Exception:
+        return False
+
+
+class _StreamCutError(RuntimeError):
+    """A llama.cpp stream cut twice without a finish_reason
+    (LLMOrchestrator._stream_was_cut): a failed call, like any transport
+    failure."""
+
+
+# What replaces a conclusion the code refuted after every rewrite
+# (AgenticOrchestrator._replace_refuted_conclusion).
+_REFUTED_CONCLUSION_WORDS: Dict[str, Dict[str, str]] = {
+    "en": {
+        "quoted": (
+            "The explanation this turn proposed does not hold against the "
+            "code, which refuted {n} of its claims: {claims}. What the code "
+            "does show is in the evidence below."
+        ),
+        "plain": (
+            "The explanation this turn proposed does not hold against the "
+            "code, which refuted {n} of its claims. What the code does show "
+            "is in the evidence below."
+        ),
+    },
+    "es": {
+        "about": (
+            "La explicación que este turno propuso no se sostiene frente al "
+            "código: este refutó {n} de sus afirmaciones, sobre {names}. Lo "
+            "que el código sí muestra está en la evidencia."
+        ),
+        "plain": (
+            "La explicación que este turno propuso no se sostiene frente al "
+            "código: este refutó {n} de sus afirmaciones. Lo que el código "
+            "sí muestra está en la evidencia."
+        ),
+    },
+}
+_REFUTED_CONCLUSION_WORDS["en"]["about"] = _REFUTED_CONCLUSION_WORDS["en"]["plain"]
+_REFUTED_CONCLUSION_WORDS["es"]["quoted"] = _REFUTED_CONCLUSION_WORDS["es"]["plain"]
+
 _NO_CAUSE_SAID_RE = re.compile(
     r"\bno se (?:ha )?(?:estableci[oó]|pudo establecer|encontr[oó])"
     r"|\bsin verificar\b|\bno (?:est[aá]|qued[oó]) establecid"
@@ -7149,11 +7318,7 @@ _METRIC_INSERTS = {
 # remedy, or the reverse; the headline rate leaves it out rather than
 # counting it as either. The dispatch, the handler and the report all read
 # this one table.
-_OUTCOME_COMMANDS = (
-    ("/accept", "right"),
-    ("/reject", "wrong"),
-    ("/partial", "partial"),
-)
+_OUTCOME_COMMANDS = (("/accept", "right"), ("/reject", "wrong"), ("/partial", "partial"))
 _OUTCOME_VERDICTS = tuple(_verdict for _, _verdict in _OUTCOME_COMMANDS)
 
 # metric_outcomes.correct_rival when the label names no rival: the turn
@@ -20711,7 +20876,8 @@ class JsonContracts:
         Production shows two failure shapes the strict json.loads lost
         entirely, nine times in one session: a markdown fence wrapping the
         object (emitted despite response_format=json_object — the constraint
-        is not reaching sampling on this serving stack), and truncation
+        did not reach sampling on the serving stack of the time; round 33's
+        router log shows the grammar applied), and truncation
         mid-array when a repetition loop rode the generation into the token
         cap. Both leave a perfectly good prefix that the strict parser threw
         away, starving the falsification machinery of the very evidence it
@@ -20928,11 +21094,9 @@ def _anchor_lines(
             for _m in range(min(nums) - 3, max(nums) + 7)
             if _m in cited and cited[_m][0] == _label
         ],
-        (
-            sorted(_m for _m, (_l, _) in cited.items() if _l == _label)
-            if _size >= 15
-            else []
-        ),
+        sorted(_m for _m, (_l, _) in cited.items() if _l == _label)
+        if _size >= 15
+        else [],
     ):
         _run = _bare_run(_fr, [cited[_m][1] for _m in _span], once=len(_span) > 10)
         if _run:
@@ -20968,7 +21132,8 @@ def _quote_found(quote_key: str, body_key: str) -> bool:
     if quote_key in body_key:
         return True
     _frags = [
-        _f for _f in (_x.strip() for _x in _ELISION_RE.split(quote_key)) if len(_f) >= 4
+        _f for _f in (_x.strip() for _x in _ELISION_RE.split(quote_key))
+        if len(_f) >= 4
     ]
     if len(_frags) < 2 or max(len(_f) for _f in _frags) < 20:
         return False
@@ -21479,6 +21644,103 @@ class LLMOrchestrator:
                 )
         return _aligned
 
+    @staticmethod
+    def _stream_was_cut(result: Any, model: str, ep_type: str) -> bool:
+        """True when a llama.cpp chat stream ended without a finish_reason.
+
+        llama.cpp closes every stream with one ("stop", "length"); the shared
+        client reads a stream to EOF, so a server that died mid-answer
+        returns what it had written with finish_reason None, no error and
+        not truncated. Round 33: the server process restarted during an
+        agentic step, the step's 678 tokens came back as a whole answer and
+        a claim was salvaged from the cut JSON. Chat endpoints on llama.cpp
+        only, where the field is known to arrive; anything else is left
+        alone. Never raises: False.
+        """
+        try:
+            return bool(
+                result is not None
+                and getattr(result, "content", "")
+                and getattr(result, "finish_reason", "x") is None
+                and ep_type == "chat"
+                and get_model_backend(model) == "llamacpp"
+            )
+        except Exception:
+            return False
+
+    # A prefix-carrying call that processed at least this many prompt tokens
+    # anew, with under a tenth of that reused, re-paid its prefix
+    # (_note_kv_reuse). Above any call's own volatile part (round 33's
+    # largest, an agentic step, was ~21k) and well under the prefix (~100k).
+    _REPREFILL_MIN_TOKENS = 32768
+
+    def _note_kv_reuse(
+        self, result: Any, label: Optional[str], system_prompt: str
+    ) -> None:
+        """Say when a call that carries the turn prefix paid for it again.
+
+        llama.cpp reports, per call, the prompt tokens it reused from the
+        slot's cache and those it processed anew (the shared client's
+        cache_n / prompt_n). Round 33 lost the prefix to a server restart and
+        nothing said so: the next call took 143 s for a 12k-token prompt.
+        Only calls whose system starts with the turn prefix are judged — one
+        with a system of its own has nothing to reuse — and kv_prime, whose
+        job is to fill the slot, is not. Logged with the turn metric
+        kv_reprefills; changes nothing about the call. Never raises.
+        """
+        try:
+            _p = getattr(result, "prompt_n", None)
+            _c = getattr(result, "cache_n", None)
+            if not isinstance(_p, int) or not isinstance(_c, int):
+                return
+            if str(label or "") == "kv_prime":
+                return
+            if _p < self._REPREFILL_MIN_TOKENS or _c * 10 > _p:
+                return
+            _shared = [
+                _x
+                for _x in (
+                    getattr(self._f, "_prefix_invariant", "") or "",
+                    getattr(self._f, "_prelim_system_this_turn", "") or "",
+                )
+                if _x
+            ]
+            if not any(str(system_prompt or "").startswith(_x) for _x in _shared):
+                return
+            self._f._log_debug(
+                f"⚠️ {label or 'LLM call'}: {_p} prompt tokens processed anew, "
+                f"{_c} reused from the cache — the turn prefix was not in the "
+                f"slot (server restart, eviction or a changed prefix), and this "
+                f"call paid its prefill again"
+            )
+            self._f._bump_turn_metric("kv_reprefills")
+        except Exception:
+            pass
+
+    def _note_stream_cut(self, label: Optional[str], result: Any) -> None:
+        """Say that a stream was cut, and what it costs next. Never raises.
+
+        Counted with the turn's failed calls (_llm_failures_this_turn): the
+        call is re-sent, but the turn did lose one.
+        """
+        try:
+            self._f._log_debug(
+                f"⚠️ {label or 'LLM call'}: stream ended without finish_reason "
+                f"after {len(getattr(result, 'content', '') or '')} chars — the "
+                f"server dropped the connection, most likely restarted: the KV "
+                f"prefix is gone and the next call re-prefills it. Sent once "
+                f"more."
+            )
+            _t = getattr(self._f, "_llm_failures_this_turn", None)
+            if not isinstance(_t, dict):
+                _t = {}
+                self._f._llm_failures_this_turn = _t
+            _t["count"] = int(_t.get("count", 0)) + 1
+            _t["last"] = str(label or "unlabelled")
+            _t["stream_cuts"] = int(_t.get("stream_cuts", 0)) + 1
+        except Exception:
+            pass
+
     def _count_cut(self, census: Dict[str, Any], label: str) -> None:
         """Add a heavy call to the turn's cut census as it is sent: its cut,
         its volatile part, and its label when it carried no turn context
@@ -21501,19 +21763,30 @@ class LLMOrchestrator:
             pass
 
     def _note_thinking_outcome(
-        self, result: Any, label: Optional[str], answer_chars: int
+        self,
+        result: Any,
+        label: Optional[str],
+        answer_chars: int,
+        budget: int = 0,
+        spliced: int = 0,
     ) -> None:
         """Say what a thinking call actually did, from what came back.
-        Three outcomes, told apart by the shared client's reasoning_chars
-        and answer_from_reasoning (an older client has neither: silent):
-        - reasoning apart from the answer: it thought — logged with sizes,
-          the cost the allowance and the turn time pay for;
+        Told apart by the shared client's reasoning_chars and
+        answer_from_reasoning (an older client has neither: silent):
+        - reasoning apart from the answer: it thought — logged with sizes
+          and the budget, the cost the turn time pays for;
         - the answer taken from the reasoning channel: it did not think
           apart from it — a JSON grammar the server applies from the first
           token, or a scratchpad that ran out of max_tokens (truncated);
         - no reasoning at all: the request was not honoured — the server's
-          template ignored chat_template_kwargs.
-        The last two are warned once per call family (cycle and round
+          template ignored chat_template_kwargs;
+        - more reasoning than the budget allows: more than six characters
+          a token, where reasoning runs at 3.5-5, so the server did not
+          enforce reasoning_budget_tokens;
+        - the budget's closing sentence found in the answer (`spliced`,
+          already stripped by _strip_budget_message): a build that splices
+          it there.
+        Each problem is warned once per call family (cycle and round
         numbers stripped), so a run says it once instead of per cycle.
         Never raises.
         """
@@ -21522,6 +21795,18 @@ class LLMOrchestrator:
             if _chars is None:
                 return
             _name = label or "call"
+            # (kind, text): a kind is warned once per call family.
+            _issues: List[Tuple[str, str]] = []
+            if spliced:
+                _issues.append(
+                    (
+                        "spliced",
+                        f"the server put the budget's closing sentence into "
+                        f"the answer ({spliced}x, stripped) — a build that "
+                        f"keeps counting the budget after the thinking ends "
+                        f"on its own; update llama.cpp",
+                    )
+                )
             if getattr(result, "answer_from_reasoning", False):
                 _why = (
                     "the scratchpad ran out of max_tokens"
@@ -21529,26 +21814,45 @@ class LLMOrchestrator:
                     else "a JSON grammar applied from the first token leaves "
                     "no room to think before the object"
                 )
-                _issue = f"answer came back in the reasoning channel — {_why}"
-            elif not _chars:
-                _issue = (
-                    "no reasoning came back — the server did not honour "
-                    "chat_template_kwargs (template or build)"
+                _issues.append(
+                    (
+                        "reasoning_channel",
+                        f"answer came back in the reasoning channel — {_why}",
+                    )
                 )
-            else:
+            elif not _chars:
+                _issues.append(
+                    (
+                        "no_reasoning",
+                        "no reasoning came back — the server did not honour "
+                        "chat_template_kwargs (template or build)",
+                    )
+                )
+            if budget and _chars > budget * 6:
+                _issues.append(
+                    (
+                        "over_budget",
+                        f"reasoned {_chars} chars against a budget of "
+                        f"{budget} tokens — the server did not enforce "
+                        f"reasoning_budget_tokens (a build before b9982, or "
+                        f"--reasoning-budget set at launch)",
+                    )
+                )
+            if not _issues:
                 self._f._log_debug(
-                    f"🧠 {_name}: reasoned {_chars} chars, answered "
-                    f"{answer_chars} chars"
+                    f"🧠 {_name}: reasoned {_chars} chars (budget {budget} "
+                    f"tokens), answered {answer_chars} chars"
                 )
                 return
             _family = re.sub(r"_[cr]\d+$", "", _name)
             _seen = getattr(self._f, "_thinking_issues_logged", None)
             if _seen is None:
                 _seen = self._f._thinking_issues_logged = set()
-            if (_family, _issue) in _seen:
-                return
-            _seen.add((_family, _issue))
-            logger.warning(f"[LLM] 🧠 {_name}: thinking asked for, {_issue}")
+            for _kind, _text in _issues:
+                if (_family, _kind) in _seen:
+                    continue
+                _seen.add((_family, _kind))
+                logger.warning(f"[LLM] 🧠 {_name}: thinking asked for, {_text}")
         except Exception:
             pass
 
@@ -21568,6 +21872,9 @@ class LLMOrchestrator:
         # opt-in (see the thinking policy region), so a call site that says
         # nothing goes out with thinking explicitly off.
         enable_thinking: Optional[bool] = None,
+        # Tokens this call may spend thinking (reasoning_budget_tokens);
+        # None: llm_thinking_budget. Read only when it thinks.
+        thinking_budget: Optional[int] = None,
         log_raw_response: bool = False,
         return_meta: bool = False,
         # DECIDE THIS for every call site; test_h59 fails on one that does
@@ -21950,12 +22257,16 @@ class LLMOrchestrator:
                     "parameter — update lib/shared_resources.py; calls that "
                     "would think go out without thinking"
                 )
+        _budget = 0
         if not enable_thinking:
             _effort = ""
-        elif max_tokens and max_tokens > 0:
-            max_tokens += max(
-                0, int(getattr(self._f.valves, "llm_thinking_token_allowance", 0) or 0)
-            )
+        else:
+            _budget = _thinking_budget(thinking_budget, self._f.valves)
+            if max_tokens and max_tokens > 0:
+                # The reasoning counts against n_predict: the answer keeps
+                # its own max_tokens after the budget, and room for the
+                # sentence the server closes an exhausted budget with.
+                max_tokens += _budget + _THINKING_BUDGET_MESSAGE_TOKENS
 
         # Region: anti-repetition. Built before the dedup and cache keys:
         # it changes what the sampler produces, and valves are live.
@@ -22018,9 +22329,16 @@ class LLMOrchestrator:
                 **(_extra_body or {}),
                 **{k: v for k, v in _THINKING_SAMPLER.items() if k != "temperature"},
             }
+            # Top-level request fields only llama.cpp reads; another
+            # backend could refuse them, and the switch itself goes only
+            # to llama.cpp as well (shared client).
+            if get_model_backend(model_override or self._f.valves.llm_model) == (
+                "llamacpp"
+            ):
+                _extra_body.update(_thinking_budget_fields(_budget))
             self._f._log_debug(
-                f"🧠 {label or 'call'}: thinking at effort {_effort} "
-                f"(temperature {temperature}, top_p "
+                f"🧠 {label or 'call'}: thinking at effort {_effort}, budget "
+                f"{_budget} tokens (temperature {temperature}, top_p "
                 f"{_THINKING_SAMPLER['top_p']}, presence_penalty "
                 f"{_THINKING_SAMPLER['presence_penalty']})"
             )
@@ -22209,42 +22527,63 @@ class LLMOrchestrator:
                                 _DEADLINE_RETRY_MIN_S,
                                 _DEADLINE_RETRY_SHARE * float(total_timeout),
                             )
-                    result = await _shared_call_llm(
-                        prompt=prompt,
-                        system=system_prompt,
-                        base_url=self._f.valves.LLM_BASE_URL,
-                        model=model,
-                        api_token=self._f.valves.LLM_API_TOKEN,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        timeout=_http_timeout,
-                        max_retries=_retries,
-                        sock_read=(
-                            self._f.valves.llm_sock_read_timeout
-                            if self._f.valves.llm_sock_read_timeout > 0
-                            else None
-                        ),
-                        endpoint_type=ep_type,
-                        response_format=response_format,
-                        enable_thinking=enable_thinking,
-                        log_raw_response=log_raw_response,
-                        label=label,
-                        return_meta=True,
-                        extra_body=_call_extra,
-                        **({"reasoning_effort": _effort} if _effort else {}),
-                        **_retry_kw,
-                    )
+                    async def _send():
+                        return await _shared_call_llm(
+                            prompt=prompt,
+                            system=system_prompt,
+                            base_url=self._f.valves.LLM_BASE_URL,
+                            model=model,
+                            api_token=self._f.valves.LLM_API_TOKEN,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            timeout=_http_timeout,
+                            max_retries=_retries,
+                            sock_read=(
+                                self._f.valves.llm_sock_read_timeout
+                                if self._f.valves.llm_sock_read_timeout > 0
+                                else None
+                            ),
+                            endpoint_type=ep_type,
+                            response_format=response_format,
+                            enable_thinking=enable_thinking,
+                            log_raw_response=log_raw_response,
+                            label=label,
+                            return_meta=True,
+                            extra_body=_call_extra,
+                            **({"reasoning_effort": _effort} if _effort else {}),
+                            **_retry_kw,
+                        )
+
+                    result = await _send()
+                    # A stream the server stopped writing to mid-answer
+                    # (_stream_was_cut) is not an answer: sent once more,
+                    # and a second cut is a failed call, never half a JSON
+                    # handed on as whole.
+                    if self._stream_was_cut(result, model, ep_type):
+                        self._note_stream_cut(label, result)
+                        result = await _send()
+                        if self._stream_was_cut(result, model, ep_type):
+                            raise _StreamCutError(
+                                f"{label or 'call'}: the stream was cut twice "
+                                f"without a finish_reason"
+                            )
+                    self._note_kv_reuse(result, label, system_prompt)
 
                     content = result.content if result else ""
                     if enable_thinking and result is not None:
-                        self._note_thinking_outcome(result, label, len(content))
+                        content, _spliced = _strip_budget_message(content)
+                        self._note_thinking_outcome(
+                            result, label, len(content), _budget, _spliced
+                        )
                     # Region: JSON-contract normalization, one owner for all
                     # consumers. An AST audit found SEVENTEEN call sites doing
                     # a strict json.loads on json_object responses — every
                     # classifier, arbiter and metacog stage — while this
                     # serving stack demonstrably returns fenced JSON on those
-                    # calls (the response_format constraint is not reaching
-                    # sampling; the router is the suspect). Each site failed
+                    # calls (the response_format constraint did not reach
+                    # sampling then; round 33's router log shows the grammar
+                    # applied, and the ladder stays for fences and
+                    # truncations). Each site failed
                     # silently to its fallback. Rather than teach seventeen
                     # parsers the tolerant ladder, the producer normalizes
                     # once: if the ladder (fence strip → clean parse →
@@ -22874,10 +23213,7 @@ _RELATION_NODE_CAP = 200
 # and B", "X calls A, B and C", "A and B call X" (and the Spanish forms).
 _CONJ_SYM = r"`?[A-Za-z_][\w.]*`?"
 _CONJ_LIST = (
-    _CONJ_SYM
-    + r"(?:\s*,\s*"
-    + _CONJ_SYM
-    + r")*,?\s+(?:and|y|&)\s+(?:also\s+)?"
+    _CONJ_SYM + r"(?:\s*,\s*" + _CONJ_SYM + r")*,?\s+(?:and|y|&)\s+(?:also\s+)?"
     + _CONJ_SYM
 )
 _CONJ_PASSIVE_RE = re.compile(
@@ -23157,11 +23493,8 @@ def _relation_edge_status(idx: Any, caller: str, callee: str, project_id: str) -
                 tail = e.dst.split(".")[-1]
                 if tail == callee_bare or (made and tail == made.split(".")[-1]):
                     _reach = _edge_reaches(
-                        idx,
-                        e.dst,
-                        callee if tail == callee_bare else made,
-                        project_id,
-                        sq,
+                        idx, e.dst, callee if tail == callee_bare else made,
+                        project_id, sq,
                     )
                     if _reach:
                         return "indirect"
@@ -24594,7 +24927,9 @@ class AgenticEvidenceLedger:
                         and _c.subject == claim.subject
                         and tuple(sorted(_c.valid_qids)) == _sig[1]
                         and _is_restatement(
-                            _restatement_signature(_c.text, _c.subject, _c.valid_qids),
+                            _restatement_signature(
+                                _c.text, _c.subject, _c.valid_qids
+                            ),
                             _mine,
                         )
                     ),
@@ -25935,8 +26270,8 @@ class AgenticEvidenceVerifier:
         "code but a conclusion drawn from it — a cause guessed at, a "
         '"must be either A or B", a prediction, an explanation of why '
         "something happens at run time — or a statement about this prompt "
-        'rather than the code ("X is not provided", "none of the '
-        'symbols shown does Y"): no line can settle it. It is reported '
+        "rather than the code (\"X is not provided\", \"none of the "
+        "symbols shown does Y\"): no line can settle it. It is reported "
         "apart and counts neither way; give no lines. A claim about what "
         "the code does, even one hard to settle, is not an inference.\n"
     )
@@ -26119,7 +26454,9 @@ class AgenticEvidenceVerifier:
             def _named(_text: str) -> List[Tuple[int, str]]:
                 _got: List[Tuple[int, str]] = []
                 for _m in _ASKED_NAME_RE.finditer(_text):
-                    for _raw in re.split(r"[\s(),]+", _m.group(1) or _m.group(2) or ""):
+                    for _raw in re.split(
+                        r"[\s(),]+", _m.group(1) or _m.group(2) or ""
+                    ):
                         _raw = _raw.strip(".:;'\"")
                         if _raw:
                             _got.append((_m.start(), _raw))
@@ -26135,7 +26472,9 @@ class AgenticEvidenceVerifier:
                     )
                     if _q and _q not in _said
                 ]
-                _kinds = {_raw: broker.classify(_raw, project_id) for _, _raw in _names}
+                _kinds = {
+                    _raw: broker.classify(_raw, project_id) for _, _raw in _names
+                }
                 # ── Step 1: the call sites of what is said to be called ──
                 _shape = _CLAIM_CALL_SHAPE_RE.search(_text)
                 if _shape:
@@ -26144,7 +26483,9 @@ class AgenticEvidenceVerifier:
                         for _pos, _raw in _names
                         if _kinds[_raw][1] == "body"
                     ]
-                    _before = [_q for _pos, _q in _callable if _pos < _shape.start()]
+                    _before = [
+                        _q for _pos, _q in _callable if _pos < _shape.start()
+                    ]
                     _target = (
                         _before[-1]
                         if _before
@@ -26250,7 +26591,9 @@ class AgenticEvidenceVerifier:
                 dropped.append(subject)
                 continue
             text = (
-                broker.expand_for_claims(subject, project_id, focus[subject], sources)
+                broker.expand_for_claims(
+                    subject, project_id, focus[subject], sources
+                )
                 if focus and focus.get(subject)
                 else broker.resolve("EXPAND", subject, project_id)
             )
@@ -26328,7 +26671,8 @@ class AgenticEvidenceVerifier:
                 _open = sum(
                     1
                     for _n in _idxs
-                    if (verdicts.get(_n) or ("indeterminate", ""))[0] == "indeterminate"
+                    if (verdicts.get(_n) or ("indeterminate", ""))[0]
+                    == "indeterminate"
                 )
                 self._f._bump_turn_metric(f"evidence_{_kind}_claims", len(_idxs))
                 self._f._bump_turn_metric(f"evidence_{_kind}_indeterminate", _open)
@@ -26431,28 +26775,20 @@ class AgenticEvidenceVerifier:
                 # Bare: outside the backticks, where the claim did not mark
                 # it as code.
                 _ticks = [_m.span() for _m in re.finditer(r"`[^`]*`", _tx)]
-                _cands = (
-                    [(_c, False) for _c in _marked]
-                    + [
-                        (
-                            _m.group(0),
-                            not any(_a <= _m.start() < _b for _a, _b in _ticks),
-                        )
-                        for _m in re.finditer(
-                            r"\b[A-Za-z_]\w*_\w+\b|\b[a-z]+[A-Z]\w+\b", _tx
-                        )
-                    ]
-                    + [
-                        # Then a class name written bare (not the head of a
-                        # dotted one, whose last part is what is searched):
-                        # after the rest, so it takes a place only when one is left.
-                        (
-                            _m.group(0),
-                            not any(_a <= _m.start() < _b for _a, _b in _ticks),
-                        )
-                        for _m in re.finditer(r"\b[A-Z]\w*[a-z][A-Z]\w*\b(?!\.\w)", _tx)
-                    ]
-                )
+                _cands = [(_c, False) for _c in _marked] + [
+                    (_m.group(0), not any(_a <= _m.start() < _b for _a, _b in _ticks))
+                    for _m in re.finditer(
+                        r"\b[A-Za-z_]\w*_\w+\b|\b[a-z]+[A-Z]\w+\b", _tx
+                    )
+                ] + [
+                    # Then a class name written bare (not the head of a
+                    # dotted one, whose last part is what is searched):
+                    # after the rest, so it takes a place only when one is left.
+                    (_m.group(0), not any(_a <= _m.start() < _b for _a, _b in _ticks))
+                    for _m in re.finditer(
+                        r"\b[A-Z]\w*[a-z][A-Z]\w*\b(?!\.\w)", _tx
+                    )
+                ]
                 for _c, _bare in _cands:
                     if _c in _ex:
                         continue
@@ -26461,14 +26797,18 @@ class AgenticEvidenceVerifier:
                         not _bare and _c in _quoted and bool(re.fullmatch(r"\w+", _c))
                     )
                     _c = _c.strip().rstrip("()")
-                    _tail = _c.rsplit(".", 1)[-1] if re.fullmatch(r"[\w.]+", _c) else _c
+                    _tail = _c.rsplit(".", 1)[-1] if re.fullmatch(
+                        r"[\w.]+", _c
+                    ) else _c
                     if len(_tail) < 4 or _tail in _own or _c in _own:
                         continue
                     if _tail in _taken:
                         continue
                     # A word, not a name: the body does not hold it, and
                     # no code of the project uses it.
-                    if _bare and not re.search(r"\b" + re.escape(_tail) + r"\b", whole):
+                    if _bare and not re.search(
+                        r"\b" + re.escape(_tail) + r"\b", whole
+                    ):
                         if _vocab is None:
                             try:
                                 _vocab = _broker.code_vocabulary(project_id)
@@ -26603,7 +26943,7 @@ class AgenticEvidenceVerifier:
                         _more = len(_vin) - 12
                         if _vs:
                             _out.append(
-                                f'«"{_term}"» — as a string in the code — '
+                                f"«\"{_term}\"» — as a string in the code — "
                                 f"occurs on {len(_vs)} line(s) in the project"
                                 + (
                                     " — search capped, not complete"
@@ -26783,7 +27123,6 @@ class AgenticEvidenceVerifier:
                 f"🤖 Evidence: {sum(len(_v) for _v in groups.values())} claim(s) "
                 f"judged in {len(_lots)} lots of at most {_JUDGE_LOT_CLAIMS}"
             )
-
         def _lot_bodies(_lot: Dict[str, List[int]]) -> Dict[str, str]:
             # A lot's subjects, every supporting text, and the body of any
             # other subject its claims name: "A reads X from B" is settled
@@ -26807,7 +27146,9 @@ class AgenticEvidenceVerifier:
                 await self._judge_once(claims, _lot, _lb, aligned_prefix, sources)
             )
         # For [JUDGE-TURN]: the first reading, then what the second changed.
-        _bump = getattr(self._f, "_bump_turn_metric", None) or (lambda *_a, **_k: None)
+        _bump = getattr(self._f, "_bump_turn_metric", None) or (
+            lambda *_a, **_k: None
+        )
         _judged = [_n for _s, _v in groups.items() if _s in bodies for _n in _v]
         _bump("judge_lots", len(_lots))
         _bump("judge_claims", len(_judged))
@@ -27120,11 +27461,9 @@ class AgenticEvidenceVerifier:
                     dropped += 1
                     out[n] = (
                         "indeterminate",
-                        (
-                            "its cited lines do not hold its anchor"
-                            if _how == "unanchored"
-                            else "quote not found in any body"
-                        ),
+                        "its cited lines do not hold its anchor"
+                        if _how == "unanchored"
+                        else "quote not found in any body",
                     )
                     continue
                 if _how == "lines":
@@ -27262,7 +27601,9 @@ class AgenticEvidenceVerifier:
                 f"other than the claim's own subject — cross-symbol "
                 f"readings, {elsewhere - _own_only} kept"
             )
-        _bump = getattr(self._f, "_bump_turn_metric", None) or (lambda *_a, **_k: None)
+        _bump = getattr(self._f, "_bump_turn_metric", None) or (
+            lambda *_a, **_k: None
+        )
         if _via_uses:
             _bump("judge_via_uses", _via_uses)
             self._f._log_debug(
@@ -27297,7 +27638,9 @@ class AgenticEvidenceVerifier:
         # description (call sites, search facts) is no zone's.
         _seen_ev = getattr(self._f, "_judge_evidence_this_turn", None)
         if isinstance(_seen_ev, set):
-            _seen_ev.update(_k for _k in _ev_bodies if _k and not re.search(r"\s", _k))
+            _seen_ev.update(
+                _k for _k in _ev_bodies if _k and not re.search(r"\s", _k)
+            )
         return out
 
     async def judge_texts(
@@ -27335,7 +27678,9 @@ class AgenticEvidenceVerifier:
             _held = set(
                 re.findall(r"### (?:Body|Definition) of ([\w.]+)", bodies_text)
             ) | set(re.findall(r"(?:def|class)\s+(\w+)", bodies_text))
-            _extra = self.supporting_texts([("", str(_t)) for _t in texts], _held, _pid)
+            _extra = self.supporting_texts(
+                [("", str(_t)) for _t in texts], _held, _pid
+            )
             if _extra:
                 bodies_text = (
                     bodies_text
@@ -27409,6 +27754,7 @@ class AgenticEvidenceVerifier:
                 # a real one that does not entail the claim — the step a
                 # scratchpad is for. Isolated, so thinking costs no prefill.
                 enable_thinking=True,
+                thinking_budget=_THINK_BUDGET_FORGE_JUDGE,
             )
         except Exception as _e:
             self._f._log_debug(f"🤖 Forge {purpose}: call failed ({_e!r})")
@@ -27569,7 +27915,9 @@ class AgenticEvidenceVerifier:
 
             _out: List[str] = []
             for _a, _b in _conjoined_call_pairs(claim.text, _resolve):
-                _st = _relation_edge_status(_si, _a.rsplit(".", 1)[-1], _b, project_id)
+                _st = _relation_edge_status(
+                    _si, _a.rsplit(".", 1)[-1], _b, project_id
+                )
                 if _st != "direct":
                     _out.append(
                         f"{_a.rsplit('.', 1)[-1]} → {_b.rsplit('.', 1)[-1]} ({_st})"
@@ -27792,7 +28140,7 @@ class AgenticStaticVerifier:
         if _overturned:
             self._f._bump_turn_metric("never_updated_refuted", len(_overturned))
             await self._f._emit_status(
-                f'🤖 Verify · Popper: "never updated" refuted for '
+                f"🤖 Verify · Popper: \"never updated\" refuted for "
                 f"{', '.join(dict.fromkeys(_overturned))} — the body assigns it"
             )
         if _withheld:
@@ -29154,7 +29502,9 @@ class AgenticStaticVerifier:
         """
         kind = str(check.get("kind") or "")
         _ends = [str(check.get("src") or ""), str(check.get("dst") or "")]
-        if kind in ("calls", "called_by") and not _names_both_ends(claim.text, _ends):
+        if kind in ("calls", "called_by") and not _names_both_ends(
+            claim.text, _ends
+        ):
             # A relation between symbols the sentence does not both name is
             # some other claim's: it tells nothing about this one.
             _scope = EvidenceScope.MENTION
@@ -29460,7 +29810,9 @@ class AgenticTestabilityClassifier:
                 # Either branch of a conditional written in the callee's
                 # place may be the one called (_call_targets).
                 called |= {
-                    _f.id for _f in _call_targets(node.func) if isinstance(_f, ast.Name)
+                    _f.id
+                    for _f in _call_targets(node.func)
+                    if isinstance(_f, ast.Name)
                 }
         builtins = (
             set(dir(__builtins__))
@@ -31082,9 +31434,9 @@ _lift_test_cases()
 
         def _hooked(_f: ast.AST) -> bool:
             return any(
-                ast.unparse(_d.func if isinstance(_d, ast.Call) else _d).rsplit(".", 1)[
-                    -1
-                ]
+                ast.unparse(_d.func if isinstance(_d, ast.Call) else _d).rsplit(
+                    ".", 1
+                )[-1]
                 not in _plain
                 for _d in getattr(_f, "decorator_list", [])
             )
@@ -31235,7 +31587,8 @@ _lift_test_cases()
                     _c
                     for _c in _left
                     if not any(
-                        _d != _c and re.search(rf"\b{_d}\b", _cut[_c]) for _d in _left
+                        _d != _c and re.search(rf"\b{_d}\b", _cut[_c])
+                        for _d in _left
                     )
                 ]
                 _c = (_ready or _left)[0]
@@ -32951,7 +33304,9 @@ class AgenticPreplanner:
             # a `verify_static` step and `self._f._metacognitive_engine`,
             # neither of which exists, and the steps went to look for them.
             _on = (
-                getattr(getattr(self._f, "valves", None), "arbiter_framing_brief", "on")
+                getattr(
+                    getattr(self._f, "valves", None), "arbiter_framing_brief", "on"
+                )
                 == "on"
             )
             self._f._set_turn_metric("preplan_brief_facts", len(_facts) if _on else 0)
@@ -35249,9 +35604,9 @@ class AgenticToolBroker:
             _const = self._module_constant(sym, project_id)
             if _const:
                 return _const
-            return self._relocated(sym, project_id, focus=focus, sources=sources) or (
-                f"[EXPAND: symbol '{sym}' not found in the index]"
-            )
+            return self._relocated(
+                sym, project_id, focus=focus, sources=sources
+            ) or (f"[EXPAND: symbol '{sym}' not found in the index]")
         state = self._f._conversation_state_manager.get(project_id)
         block = None
         for bh in self._f._symbol_index.find_blocks(qid, project_id):
@@ -35267,7 +35622,9 @@ class AgenticToolBroker:
             _many = (
                 sorted(
                     _q
-                    for _q in self._f._symbol_index.get_all_qualified_names(project_id)
+                    for _q in self._f._symbol_index.get_all_qualified_names(
+                        project_id
+                    )
                     or ()
                     if _q.endswith("." + qid)
                 )
@@ -35337,9 +35694,7 @@ class AgenticToolBroker:
                     f"{_total} chars. {qid} is {_total // _cap}x the cap and "
                     f"CANNOT be reassembled by expanding it — do not ask for "
                     f"its body again, and do not guess its remaining "
-                    f"contents. Expand a NAMED member instead."
-                    + _hint
-                    + "]"
+                    f"contents. Expand a NAMED member instead." + _hint + "]"
                     + ("\n" + _past if _past else "")
                 )
             else:
@@ -35387,7 +35742,9 @@ class AgenticToolBroker:
             ):
                 return ""
             _skip: Set[str] = self.footer_seen
-            _skip |= set(getattr(self._f, "_definitions_in_shared_context", None) or ())
+            _skip |= set(
+                getattr(self._f, "_definitions_in_shared_context", None) or ()
+            )
             _skip.add(qid)
             _owner = ""
             try:
@@ -35711,10 +36068,8 @@ class AgenticToolBroker:
             if _key in _was:
                 _idx = _was[_key]
             else:
-                _py = (
-                    not _path
-                    or _path.endswith((".py", ".pyi"))
-                    or ("." not in _path.rsplit("/", 1)[-1])
+                _py = not _path or _path.endswith((".py", ".pyi")) or (
+                    "." not in _path.rsplit("/", 1)[-1]
                 )
                 _idx = _code_index(_src) if _py else None
             _now[_key] = _idx
@@ -35774,10 +36129,8 @@ class AgenticToolBroker:
                 _words = _was.get(_key)
                 if _words is None:
                     _path = str(getattr(_blk, "file_path", "") or "")
-                    _py = (
-                        not _path
-                        or _path.endswith((".py", ".pyi"))
-                        or ("." not in _path.rsplit("/", 1)[-1])
+                    _py = not _path or _path.endswith((".py", ".pyi")) or (
+                        "." not in _path.rsplit("/", 1)[-1]
                     )
                     _words = (_code_words(_src) if _py else None) or set(
                         re.findall(r"[A-Za-z_]\w*", _src)
@@ -37276,7 +37629,11 @@ class AgenticSynthesisComposer:
         if _claims:
             out.append(
                 "CLAIMS (✓ settled against code, ✗ refuted, ? not settled"
-                + ("; the refuted ones above are not repeated" if _listed else "")
+                + (
+                    "; the refuted ones above are not repeated"
+                    if _listed
+                    else ""
+                )
                 + ("; nor those read both ways" if _both else "")
                 + "):"
             )
@@ -37421,6 +37778,7 @@ class AgenticSynthesisComposer:
                 label="agentic_outline",
                 reasons_about_code=_reads_only_its_prompt(self._f),
                 enable_thinking=True,
+                thinking_budget=_THINK_BUDGET_OUTLINE,
             )
         except Exception as _e:
             self._f._log_debug(
@@ -37634,7 +37992,9 @@ class AgenticSynthesisComposer:
         # Code names in backticks, headings untouched: the line is what the
         # answer develops, so it is where the convention is shown.
         return "\n".join(
-            _l if _l.lstrip().startswith(("#", "```")) else _backtick_code_names(_l)
+            _l
+            if _l.lstrip().startswith(("#", "```"))
+            else _backtick_code_names(_l)
             for _l in _kept
         )
 
@@ -37950,7 +38310,9 @@ class AgenticSynthesisComposer:
                     ):
                         # Its ✓✓ here under ✗ in another step's list read
                         # as two findings; it is one, read both ways.
-                        lines.append(f"- ⇄ READ BOTH WAYS (see above): {c.text}")
+                        lines.append(
+                            f"- ⇄ READ BOTH WAYS (see above): {c.text}"
+                        )
                     elif c.verification == "refuted":
                         lines.append(
                             f"- {badge}✗ REFUTED: {c.text} "
@@ -37963,7 +38325,9 @@ class AgenticSynthesisComposer:
                         # this claim only when the claim is the test's own;
                         # otherwise it shows the subject, or a symbol the
                         # claim cites, runs (EvidenceScope).
-                        _ran = EvidenceTriangulation.execution_scope(c.observations)
+                        _ran = EvidenceTriangulation.execution_scope(
+                            c.observations
+                        )
                         _dyn = {
                             EvidenceScope.PROPOSITION: " ⚗ (dynamically verified)",
                             EvidenceScope.SUBJECT: (
@@ -39398,7 +39762,8 @@ class AgenticOrchestrator:
                 if not _text or _text.lstrip().startswith("["):
                     continue
                 if _n in _small_classes and (
-                    len(_text) > 6000 or any(_m.startswith(_n + ".") for _m in _names)
+                    len(_text) > 6000
+                    or any(_m.startswith(_n + ".") for _m in _names)
                 ):
                     continue
                 if _used + len(_text) > _cap and _parts:
@@ -39420,7 +39785,8 @@ class AgenticOrchestrator:
                 "signatures they hold, and do not invent one they lack. "
                 "Print each function you change whole, as it reads after "
                 "the change; do not reprint one you leave as it is, and "
-                "never shorten one with `...`.\n\n" + "\n\n".join(_parts)
+                "never shorten one with `...`.\n\n"
+                + "\n\n".join(_parts)
             )
         except Exception as _e:
             self._f._log_debug(f"🧩 Answer code bodies skipped ({_e!r})")
@@ -39619,7 +39985,11 @@ class AgenticOrchestrator:
             _open, _unop = self._open_claims_after_fold()
             _asked = self._asked_subjects(question, project_id)
             return _gaps_outline_body(
-                _open, _unop, list(_asked.get("asked_unread") or []), lang
+                _open,
+                _unop,
+                list(_asked.get("asked_unread") or []),
+                lang,
+                len(getattr(self._f, "_conclusion_refuted", None) or []),
             )
         except Exception as _e:
             self._f._log_debug(f"🤖 Outline: gaps line not computed ({_e!r})")
@@ -39829,9 +40199,9 @@ class AgenticOrchestrator:
                 if not _unrun:
                     return outline
                 _outcome = ("unrun", len(_unrun), len(_written))
-                _why = _tests_unrun_why(str((ran or {}).get("reason", "") or ""), lang)[
-                    :100
-                ]
+                _why = _tests_unrun_why(
+                    str((ran or {}).get("reason", "") or ""), lang
+                )[:100]
                 _say = (
                     f"De los {len(_written)} test(s) escritos en este turno, "
                     f"{len(_unrun)} no se ejecutaron"
@@ -39929,6 +40299,46 @@ class AgenticOrchestrator:
         except Exception:
             return []
 
+    def _refute_restated_forge_claims(self, said: List["LedgerClaim"]) -> int:
+        """Refute a conclusion claim that restates one the forge refuted.
+
+        Round 35's third turn: the forge refuted "_count_cut increments
+        split" in two rivals, both died of it, and the conclusion said it
+        again; its own check, a judge without thinking reading the claims as
+        the conclusion worded them, let it hold. The forge's judges think
+        and read the rival's bodies, so a restatement of what they refuted
+        (_is_restatement, the rule for two claims, on the same English
+        claim wording both sides use) is refuted here, with the forge's text
+        as its detail. Returns how many. Never raises: 0.
+        """
+        try:
+            _forged = getattr(self._f, "_forge_refuted_claims", None) or []
+            if not _forged:
+                return 0
+            _sigs = [(_t, _restatement_signature(_t, "", [])) for _t in _forged]
+            _n = 0
+            for _c in said:
+                if getattr(_c, "verification", "") == "refuted":
+                    continue
+                _sc = _restatement_signature(str(_c.text or ""), "", [])
+                _hit = next((_t for _t, _sg in _sigs if _is_restatement(_sc, _sg)), "")
+                if not _hit:
+                    continue
+                _c.verification = "refuted"
+                _c.verification_detail = (
+                    f"the forge refuted it this turn: «{_hit[:200]}»"
+                )
+                _n += 1
+                self._f._log_debug(
+                    f"🤖 Outline: conclusion claim «{str(_c.text or '')[:90]}» "
+                    f"restates one the forge refuted («{_hit[:90]}») — refuted"
+                )
+            if _n:
+                self._f._bump_turn_metric("conclusion_forge_refuted", _n)
+            return _n
+        except Exception:
+            return 0
+
     async def _check_conclusion(
         self,
         plan: "AgenticPlan",
@@ -39969,7 +40379,9 @@ class AgenticOrchestrator:
                 return None
             _text = _outline_section_text(
                 self._f._answer_outline,
-                (_SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"])["conclusion"],
+                (_SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"])[
+                    "conclusion"
+                ],
             )
             if not _text:
                 return None
@@ -40053,6 +40465,7 @@ class AgenticOrchestrator:
                 )
                 # A body the check read is read: counted as the tally counts.
                 self._ledger.refresh_unread()
+            self._refute_restated_forge_claims(_said)
             _refuted = [_c for _c in _said if _c.verification == "refuted"]
             _open = [
                 _c
@@ -40124,7 +40537,9 @@ class AgenticOrchestrator:
                     question=" ".join(str(question or "").split())[:600],
                     conclusion=text,
                     verdicts="\n".join(_rows),
-                    langname={"es": "Spanish", "en": "English"}.get(lang, "English"),
+                    langname={"es": "Spanish", "en": "English"}.get(
+                        lang, "English"
+                    ),
                 )
                 + _CONCLUSION_REWRITE_CLOSE,
                 system_prompt=(
@@ -40136,6 +40551,7 @@ class AgenticOrchestrator:
                 label="agentic_conclusion_rewrite",
                 reasons_about_code=_reads_only_its_prompt(self._f),
                 enable_thinking=True,
+                thinking_budget=_THINK_BUDGET_CONCLUSION_REWRITE,
             )
             # One paragraph: a heading, a rule, a fence or a list marker the
             # model put round it is no part of the conclusion.
@@ -40188,25 +40604,32 @@ class AgenticOrchestrator:
                 if not _v["refuted"] and not _v["open"]:
                     self._f._log_debug(
                         "🤖 Outline: the conclusion stands — every claim it "
-                        "makes held" + (f", after {_pass} rewrite(s)" if _pass else "")
+                        "makes held"
+                        + (f", after {_pass} rewrite(s)" if _pass else "")
                     )
                     break
                 if _pass == _CONCLUSION_REWRITES_MAX:
-                    self._f._log_debug(
-                        f"🤖 Outline: the conclusion does not stand after "
-                        f"{_pass} rewrite(s) — left as written, its verdicts "
-                        f"in the workspace"
-                    )
+                    if not self._replace_refuted_conclusion(
+                        _v["refuted"], lang, _pass
+                    ):
+                        self._f._log_debug(
+                            f"🤖 Outline: the conclusion does not stand after "
+                            f"{_pass} rewrite(s) — left as written, its "
+                            f"verdicts in the workspace"
+                        )
                     break
                 _text = _outline_section_text(
                     self._f._answer_outline, _hh["conclusion"]
                 )
                 _again = await self._rewrite_conclusion(question, _text, _v, lang)
                 if not _again or _again == " ".join(_text.split()):
-                    self._f._log_debug(
-                        "🤖 Outline: the conclusion was not written again — "
-                        "left as written, its verdicts in the workspace"
-                    )
+                    if not self._replace_refuted_conclusion(
+                        _v["refuted"], lang, _pass
+                    ):
+                        self._f._log_debug(
+                            "🤖 Outline: the conclusion was not written again "
+                            "— left as written, its verdicts in the workspace"
+                        )
                     break
                 _gone = {id(_c) for _c in _v["open"]} & {id(_c) for _c in _v["new"]}
                 if _gone:
@@ -40241,6 +40664,77 @@ class AgenticOrchestrator:
         except Exception as _e:
             self._f._log_debug(f"🤖 Outline: conclusion check stopped ({_e!r})")
 
+    def _replace_refuted_conclusion(
+        self, refuted: List["LedgerClaim"], lang: str, rewrites: int
+    ) -> bool:
+        """Put what the code refuted where a refuted conclusion stood.
+
+        Round 33's second turn: the check refuted two of the conclusion's
+        claims after both rewrites, the conclusion was "left as written",
+        and the answer opened with it under a 100% confidence line and
+        "nothing was left unverified". Left as written is published as
+        written; the verdicts in the workspace reached nobody.
+
+        The conclusion is replaced by a line the code supports — that the
+        explanation proposed does not hold, and what it got wrong — written
+        here, not by a model: a third rewrite is what failed twice. The
+        refuted texts are kept for the turn (_conclusion_refuted): the
+        answer is told not to assert them, the gaps line and the confidence
+        count them. A conclusion that is only open (nothing refuted) is
+        left as it was: unsettled is not false. Returns True when it
+        replaced it. Never raises: False.
+        """
+        try:
+            _texts: List[str] = []
+            for _c in refuted or []:
+                _t = " ".join(str(getattr(_c, "text", "") or "").split())
+                if _t and _t not in _texts:
+                    _texts.append(_t)
+            if not _texts:
+                return False
+            _w = _REFUTED_CONCLUSION_WORDS.get(lang) or _REFUTED_CONCLUSION_WORDS["en"]
+            _hh = _SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"]
+            # Claims are written in English: a line in another language names
+            # the code they are about, as the gaps line does.
+            if lang != "en":
+                _names: List[str] = []
+                for _t in _texts:
+                    _names += [_n for _n in _code_names(_t) if _n not in _names]
+                _body = (
+                    _w["about"].format(
+                        n=len(_texts),
+                        names=", ".join(f"`{_n}`" for _n in _names[:3]),
+                    )
+                    if _names
+                    else _w["plain"].format(n=len(_texts))
+                )
+            else:
+                _body = _w["quoted"].format(
+                    n=len(_texts),
+                    claims="; ".join(
+                        "«" + _gaps_claim_cut(_t) + "»" for _t in _texts[:2]
+                    ),
+                )
+            _new = _replace_outline_section(
+                self._f._answer_outline, _hh["conclusion"], _body
+            )
+            if not _new or _new == self._f._answer_outline:
+                return False
+            self._f._answer_outline = _new
+            self._f._conclusion_refuted = _texts
+            self._f._bump_turn_metric("conclusion_replaced")
+            self._f._log_debug(
+                f"🤖 Outline: the conclusion does not stand after {rewrites} "
+                f"rewrite(s) — replaced by what the code refuted "
+                f"({len(_texts)} claim(s)): «{_body[:160]}»"
+            )
+            return True
+        except Exception as _e:
+            self._f._log_debug(
+                f"🤖 Outline: refuted conclusion not replaced ({_e!r})"
+            )
+            return False
+
     def _hedge_unestablished_conclusion(self, outline: str, lang: str) -> str:
         """Open the conclusion with the no-cause line when the competition owes it.
 
@@ -40263,6 +40757,10 @@ class AgenticOrchestrator:
             if not getattr(self._f, "_serial_unestablished", None):
                 return outline
             if _settled_yes_no(self._f) is not None:
+                return outline
+            # Replaced by what the code refuted: it asserts no cause, and
+            # "unverified candidate" in front of it would contradict it.
+            if getattr(self._f, "_conclusion_refuted", None):
                 return outline
             _head = (_SECTION_HEADINGS.get(lang) or _SECTION_HEADINGS["en"])[
                 "conclusion"
@@ -40415,16 +40913,23 @@ class AgenticOrchestrator:
             self._f._log_debug(
                 f"🔤 Outline names: {_checked} checked"
                 + (
-                    " · corrected " + ", ".join(f"{_a} → {_b}" for _a, _b in _fixes[:4])
+                    " · corrected "
+                    + ", ".join(f"{_a} → {_b}" for _a, _b in _fixes[:4])
                     if _fixes
                     else ""
                 )
                 + (f" · {len(_proposed)} proposed" if _proposed else "")
-                + (f" · not in the code: {', '.join(_unknown[:4])}" if _unknown else "")
+                + (
+                    f" · not in the code: {', '.join(_unknown[:4])}"
+                    if _unknown
+                    else ""
+                )
             )
             return "\n".join(_lines)
         except Exception as _e:
-            self._f._log_debug(f"🔤 Outline names: not checked ({type(_e).__name__})")
+            self._f._log_debug(
+                f"🔤 Outline names: not checked ({type(_e).__name__})"
+            )
             return outline
 
     def _asked_subjects(self, question: str, project_id: str) -> Dict[str, List[str]]:
@@ -40776,6 +41281,18 @@ class AgenticOrchestrator:
                 ][:3]
             except Exception:
                 self._f._serial_eliminated_accounts = []
+            # What the forge's judges refuted, of every rival, for the
+            # conclusion check (_check_conclusion): round 35's answer
+            # concluded the mechanism two rivals had just died of.
+            try:
+                self._f._forge_refuted_claims = [
+                    " ".join(str(_c).split())
+                    for d in _dossiers
+                    for _c in (getattr(d, "refuted_claims", None) or [])
+                    if str(_c).strip()
+                ][:24]
+            except Exception:
+                self._f._forge_refuted_claims = []
             if _dossiers:
                 try:
                     _fates = "; ".join(
@@ -41277,7 +41794,8 @@ class AgenticOrchestrator:
             _h = max(n_held, int(_m.get("reinforce_held", 0) or 0))
             self._f._measured_reinforcement = (
                 f"{_t} claim{'' if _t == 1 else 's'} re-tested, "
-                f"{_r} refuted" + (f", {_h} held on too small a sample" if _h else "")
+                f"{_r} refuted"
+                + (f", {_h} held on too small a sample" if _h else "")
             )
         if n_tested:
             await self._f._emit_status(
@@ -43851,7 +44369,9 @@ class AgenticOrchestrator:
             }
             _tprobe = _tri.get("probe") or {}
             for _pk in ("discrepancies", "resolved", "sides_judge", "sides_graph"):
-                self._f._set_turn_metric(f"probe_{_pk}", int(_tprobe.get(_pk, 0) or 0))
+                self._f._set_turn_metric(
+                    f"probe_{_pk}", int(_tprobe.get(_pk, 0) or 0)
+                )
             _tloo = self._f._turn_triangulation["loo"]
             self._f._set_turn_metric(
                 "cal_loo_agree", sum(int(_c[0]) for _c in _tloo.values())
@@ -43992,6 +44512,11 @@ class AgenticOrchestrator:
                 _t_ok = int(_cov.get("hard", 0) or 0) + int(
                     _cov.get("structural", 0) or 0
                 )
+                # A refuted claim is settled, and counts as such everywhere
+                # else; one the conclusion made is a claim the answer got
+                # wrong, and round 33 reported 100% over two of them.
+                _t_ref = len(getattr(self._f, "_conclusion_refuted", None) or [])
+                _t_ok = max(0, _t_ok - _t_ref)
                 _t_ind = int(_cov.get("rivals_independent", 0) or 0)
                 _t_share = _confidence_share(_cov)
                 _t_pct = int(
@@ -44011,6 +44536,8 @@ class AgenticOrchestrator:
                         f"{int(_cov.get('inference', 0))} inference(s) "
                         f"not counted — not a fact about the code"
                     )
+                if _t_ref:
+                    _t_open.append(f"{_t_ref} refuted in the conclusion")
                 if getattr(self._f, "_serial_unestablished", None):
                     _t_open.append("no cause established")
                 if _asked_coverage_words(_cov):
@@ -44363,7 +44890,8 @@ class AgenticOrchestrator:
                     # straight under the last bracket line, "---" turns that
                     # line into a heading, and three answers of round 5 came
                     # back with their confidence line in heading size.
-                    + _t_line.rstrip() + "\n\n---"
+                    + _t_line.rstrip()
+                    + "\n\n---"
                     # ONCE, and said after the block, where it breaks: on a
                     # 7,338-character answer the block came back twice, the
                     # second copy rewritten from memory. Past a certain
@@ -44472,6 +45000,18 @@ class AgenticOrchestrator:
             # When no cause was established the conclusion's first words say
             # so: from the outline when it had to be told
             # (_hedge_unestablished_conclusion), always on the long route.
+            # What the conclusion check refuted, so no other section states
+            # it: round 33's second turn replaced nothing, and its mechanism
+            # and fix sections were built on the refuted claims.
+            _ref = getattr(self._f, "_conclusion_refuted", None) or []
+            if _ref:
+                _shelved += (
+                    "\n\n[WORKSPACE NOTE — not part of your answer]\n"
+                    "REFUTED BY THE CODE\n"
+                    "The code refuted these; no part of your answer states "
+                    "them as true or builds on them:\n"
+                    + "\n".join(f"- {_t}" for _t in _ref[:6])
+                )
             _lead = ""
             if getattr(self._f, "_serial_unestablished", None):
                 _lead = getattr(self._f, "_conclusion_no_cause_lead", "") or (
@@ -47042,9 +47582,7 @@ class CommandRouter:
             )
         return (float(_row[0]), int(_row[1] or 0), str(_row[2] or "")), _rest, ""
 
-    def _turn_rivals(
-        self, project_id: str, turn_started: float
-    ) -> List[Dict[str, Any]]:
+    def _turn_rivals(self, project_id: str, turn_started: float) -> List[Dict[str, Any]]:
         """
         Every rival a turn's competitions forged, numbered H1…Hn.
 
@@ -47111,11 +47649,7 @@ class CommandRouter:
                     "analysis_head": str(_r[9] or ""),
                     "belt_standing": str(_r[10] or ""),
                     "belt_note": str(_r[11] or ""),
-                    "refuted_by": (
-                        int(_r[12] or 0),
-                        int(_r[13] or 0),
-                        int(_r[14] or 0),
-                    ),
+                    "refuted_by": (int(_r[12] or 0), int(_r[13] or 0), int(_r[14] or 0)),
                     "bayes_posterior": (None if _r[15] is None else float(_r[15])),
                     "bayes_rank": int(_r[16] or 0),
                     "bayes_p_none": (None if _r[17] is None else float(_r[17])),
@@ -47159,10 +47693,13 @@ class CommandRouter:
         if _g or _c or _j:
             _line += f"\n  refuted by: graph {_g} · contract {_c} · judge {_j}"
         if rival.get("belt_standing"):
-            _line += f"\n  ◐ belt: {rival['belt_standing'].replace('_', ' ')}" + (
-                f" — {_clip_words(rival['belt_note'], 200)}"
-                if rival.get("belt_note")
-                else ""
+            _line += (
+                f"\n  ◐ belt: {rival['belt_standing'].replace('_', ' ')}"
+                + (
+                    f" — {_clip_words(rival['belt_note'], 200)}"
+                    if rival.get("belt_note")
+                    else ""
+                )
             )
         # ── Step 4: the Bayesian shadow, only once the turn is labelled ──
         if reveal_bayes and rival.get("bayes_posterior") is not None:
@@ -47173,9 +47710,7 @@ class CommandRouter:
         return _line
 
     @staticmethod
-    def _bayes_pick(
-        rivals: List[Dict[str, Any]],
-    ) -> Tuple[Optional[int], Optional[float]]:
+    def _bayes_pick(rivals: List[Dict[str, Any]]) -> Tuple[Optional[int], Optional[float]]:
         """The rival the Bayesian shadow would have chosen in one competition.
 
         The rank-1 rival, unless "none of them" has the higher posterior.
@@ -47779,7 +48314,11 @@ class CommandRouter:
         ).fetchall()
         return [
             {
-                "arm": ("(turn row purged)" if _r[1] else (_r[0] or "(before arms)")),
+                "arm": (
+                    "(turn row purged)"
+                    if _r[1]
+                    else (_r[0] or "(before arms)")
+                ),
                 "turn": (_r[2], float(_r[3])),
                 "status": str(_r[4] or ""),
                 "cause": str(_r[5] or ""),
@@ -47841,9 +48380,7 @@ class CommandRouter:
             _a["competitions"] = len(_turns.get(_arm, ()))
         return _out
 
-    def _render_forge_section(
-        self, project_id: Optional[str], wanted: Set[str]
-    ) -> List[str]:
+    def _render_forge_section(self, project_id: Optional[str], wanted: Set[str]) -> List[str]:
         """The forge's coherence table for /outcomes, or [] when nothing ran."""
         try:
             _rows = self._forge_rows(project_id)
@@ -48122,11 +48659,7 @@ class CommandRouter:
                 _p_correct = _p_none
             else:
                 _p_correct = next(
-                    (
-                        _r["bayes_posterior"]
-                        for _r in _ranked
-                        if _r["h"] == int(_correct)
-                    ),
+                    (_r["bayes_posterior"] for _r in _ranked if _r["h"] == int(_correct)),
                     None,
                 )
             # ── the same competition at other values of d ──
@@ -48239,9 +48772,7 @@ class CommandRouter:
             }
         return _out
 
-    def _render_bayes_section(
-        self, project_id: Optional[str], wanted: Set[str]
-    ) -> List[str]:
+    def _render_bayes_section(self, project_id: Optional[str], wanted: Set[str]) -> List[str]:
         """The Layer 1 versus Bayes table for /outcomes, or [] with nothing to compare."""
         try:
             _rows, _skipped = self._bayes_comparison(project_id, wanted)
@@ -48276,9 +48807,7 @@ class CommandRouter:
             )
         _lines.append(
             "Right by d: "
-            + " · ".join(
-                f"d={_d}: {_s['by_d'][_d]}/{_s['n']}" for _d in _BAYES_SENSITIVITY_D
-            )
+            + " · ".join(f"d={_d}: {_s['by_d'][_d]}/{_s['n']}" for _d in _BAYES_SENSITIVITY_D)
             + ". A verdict that flips with d is not robust."
         )
         if _s["split"]:
@@ -48386,8 +48915,12 @@ class CommandRouter:
                 _rate = "—"
             if _decided < _OUTCOME_MIN_PER_ARM:
                 _thin.append(_arm)
-            _ranked = f"{_a['ranked_hits']}/{_a['ranked']}" if _a["ranked"] else "—"
-            _per_tok = f"{_a['tokens'] / _a['right']:,.0f}" if _a["right"] else "—"
+            _ranked = (
+                f"{_a['ranked_hits']}/{_a['ranked']}" if _a["ranked"] else "—"
+            )
+            _per_tok = (
+                f"{_a['tokens'] / _a['right']:,.0f}" if _a["right"] else "—"
+            )
             # Untimed turns are charged the timed ones' mean rather than
             # nothing, which would make missing measurements look cheap.
             _per_s = (
@@ -52264,7 +52797,9 @@ class CodeBlockManager:
             def visit_Call(self, node: ast.Call):
                 # ── Attribute the call to the innermost enclosing function ──
                 if self._func_stack:
-                    caller_qid, caller_name, assigned_vars, _here = self._func_stack[-1]
+                    caller_qid, caller_name, assigned_vars, _here = self._func_stack[
+                        -1
+                    ]
                     if caller_name in all_names:
                         # One callee, or one per branch of a conditional.
                         _callees = [
@@ -53446,7 +53981,9 @@ def _framing_propositions(text: str) -> List[str]:
     """
     try:
         _text = str(text or "")
-        _code = re.compile(r"[\w.]*(?:_|\.)[\w.]*|[A-Z][a-z0-9]+[A-Z]\w*", re.ASCII)
+        _code = re.compile(
+            r"[\w.]*(?:_|\.)[\w.]*|[A-Z][a-z0-9]+[A-Z]\w*", re.ASCII
+        )
         _props: List[str] = []
         for _m in list(_PROSE_CODE_NAME_RE.finditer(_text)) + list(
             re.finditer(r"`([A-Za-z_][\w.]*)`", _text)
@@ -53532,8 +54069,6 @@ def _drop_project_imports(stmts: List[ast.stmt]) -> int:
                         _kept = [ast.Pass()]
                     setattr(_node, _field, _kept)
     return _gone
-
-
 _NEAR_MISS_MAX_EDITS = 2
 _IDENT_POOL_CACHE: Dict[Tuple[str, int, int], Set[str]] = {}
 
@@ -53598,27 +54133,24 @@ def _answer_name_grounding(
         _raw = str(text or "")
         _fenced = " ".join(re.findall(r"```.*?(?:```|$)", _raw, flags=re.S))
         _text = re.sub(r"```.*?(?:```|$)", " ", _raw, flags=re.S)
-        _occ: List[Tuple[str, int]] = (
-            [
-                (_m.group(1).strip("."), _m.start(1))
-                for _m in _PROSE_CODE_NAME_RE.finditer(_text)
-            ]
-            + [
-                (_m.group(1).strip("."), _m.start())
-                for _m in re.finditer(r"`([A-Za-z_][\w.]*)`", _text)
-            ]
-            + [
-                # The name a code span opens with: `name_corrections: Dict[...]`,
-                # `_cache[key] = …`. Round 9's design answer proposed its field
-                # only in that shape, and it was reported as not in the code.
-                (_m.group(1).strip("."), _m.start())
-                for _m in re.finditer(r"`([A-Za-z_][\w.]*)(?=[(\[:=, ])", _text)
-            ]
-        )
+        _occ: List[Tuple[str, int]] = [
+            (_m.group(1).strip("."), _m.start(1))
+            for _m in _PROSE_CODE_NAME_RE.finditer(_text)
+        ] + [
+            (_m.group(1).strip("."), _m.start())
+            for _m in re.finditer(r"`([A-Za-z_][\w.]*)`", _text)
+        ] + [
+            # The name a code span opens with: `name_corrections: Dict[...]`,
+            # `_cache[key] = …`. Round 9's design answer proposed its field
+            # only in that shape, and it was reported as not in the code.
+            (_m.group(1).strip("."), _m.start())
+            for _m in re.finditer(r"`([A-Za-z_][\w.]*)(?=[(\[:=, ])", _text)
+        ]
         _occ = [
             (_n, _s)
             for _n, _s in _occ
-            if _n and not re.fullmatch(r"[a-z0-9]+(?:\.[a-z0-9]+)+", _n)
+            if _n
+            and not re.fullmatch(r"[a-z0-9]+(?:\.[a-z0-9]+)+", _n)
             # A string literal ("name_correction") is a value, not a name.
             and _text[_s - 1 : _s] not in ("'", '"')
             # The standard library, the builtins and unittest's API are not
@@ -53817,11 +54349,9 @@ class IndexExistenceObserver(ArbiterObserver):
         return [
             self._observation(
                 not _unknown,
-                (
-                    "named nowhere in the index or the code"
-                    if _unknown
-                    else "found in the index or the code"
-                ),
+                "named nowhere in the index or the code"
+                if _unknown
+                else "found in the index or the code",
             )
         ]
 
@@ -54481,8 +55011,7 @@ class MetacognitiveReasoningEngine:
             if hops:
                 _kws = sorted({_kw for *_, _kw in sites if _kw})
                 out.append(
-                    "Where "
-                    + ", ".join(f"`{_k}`" for _k in _kws)
+                    "Where " + ", ".join(f"`{_k}`" for _k in _kws)
                     + " is read — where the reference is handed on or run "
                     f"({len(hops)}):"
                 )
@@ -54579,7 +55108,9 @@ class MetacognitiveReasoningEngine:
                 if " " in item:
                     owner = "(name shared by several classes)"
                 else:
-                    owner = name.rsplit(".", 1)[0] if "." in name else "(module level)"
+                    owner = (
+                        name.rsplit(".", 1)[0] if "." in name else "(module level)"
+                    )
                 by_class.setdefault(owner, []).append(item)
             lines = [f"{head} ({len(items)}):"]
             for owner in sorted(by_class):
@@ -54691,7 +55222,8 @@ class MetacognitiveReasoningEngine:
             return None
         if (
             status != "direct"
-            and _relation_reading(idx, span, caller, callee, project_id)[0] == "confirm"
+            and _relation_reading(idx, span, caller, callee, project_id)[0]
+            == "confirm"
         ):
             return None
         return status == "direct"
@@ -56343,9 +56875,7 @@ class BayesianRanking:
         return _p0 * rivals / (1.0 - _p0)
 
     @staticmethod
-    def posterior(
-        log_evidence: List[float], none_weight: float
-    ) -> Tuple[List[float], float]:
+    def posterior(log_evidence: List[float], none_weight: float) -> Tuple[List[float], float]:
         """
         Posterior of each rival and of "none is right", from their evidence.
 
@@ -56442,7 +56972,9 @@ class ForgeFactTriangulation:
         }
 
     @classmethod
-    def graph_scope(cls, claim: str, verdict: Optional[bool] = None) -> EvidenceScope:
+    def graph_scope(
+        cls, claim: str, verdict: Optional[bool] = None
+    ) -> EvidenceScope:
         """
         What the graph's verdict on a consequence was about.
 
@@ -56469,20 +57001,26 @@ class ForgeFactTriangulation:
             return EvidenceScope.PROPOSITION
         _rest, _rels = cls._relations(_text)
         if _rels and not any(cls._CALL_VERB_RE.search(_r[0]) for _r in _rels):
-            return EvidenceScope.COMPONENT if verdict is True else EvidenceScope.MENTION
+            return (
+                EvidenceScope.COMPONENT if verdict is True else EvidenceScope.MENTION
+            )
         _pairs = {
             (_a.rsplit(".", 1)[-1], _b.rsplit(".", 1)[-1]) for _s, _a, _b, _n in _rels
         }
         if len(_pairs) != 1:
             return EvidenceScope.COMPONENT
         _ends = set(next(iter(_pairs)))
-        _others = [_n for _n in cls._names(_text) if _n.rsplit(".", 1)[-1] not in _ends]
+        _others = [
+            _n for _n in cls._names(_text) if _n.rsplit(".", 1)[-1] not in _ends
+        ]
         _condition = not _states_only_the_call(_rest, list(_ends))
         if not _others and not _condition:
             return EvidenceScope.PROPOSITION
         if _rels[0][3] and _condition:
             return (
-                EvidenceScope.PROPOSITION if verdict is True else EvidenceScope.MENTION
+                EvidenceScope.PROPOSITION
+                if verdict is True
+                else EvidenceScope.MENTION
             )
         return EvidenceScope.COMPONENT
 
@@ -56519,7 +57057,9 @@ class ForgeFactTriangulation:
             ),
             verdict=verdict,
             regime=(
-                EpistemicRegime.POPPERIAN_FALSIFICATION if verdict is not None else None
+                EpistemicRegime.POPPERIAN_FALSIFICATION
+                if verdict is not None
+                else None
             ),
         )
 
@@ -56608,7 +57148,8 @@ class ForgeFactTriangulation:
         """A verdict Popper may act on: a static instrument backs it, which is
         deterministic where it decides, or two independent families do."""
         return ruling.verdict is not None and (
-            ruling.level >= 2 or EvidenceFamily.STATIC_ANALYSIS.value in ruling.families
+            ruling.level >= 2
+            or EvidenceFamily.STATIC_ANALYSIS.value in ruling.families
         )
 
     @classmethod
@@ -56902,7 +57443,6 @@ class ForgeFactTriangulation:
             return "dead", "falsified", False
         return _fv, _fc, _held
 
-
 class HypothesisForge:
     """Forge competing explanations, judge them, and remember the dead ones.
 
@@ -57116,6 +57656,11 @@ class HypothesisForge:
             )
         return "continue", ""
 
+    # How many verified facts, and how many characters of them, the serial
+    # generator is shown (_generate_serial_candidate).
+    _GEN_FACTS_MAX = 12
+    _GEN_FACTS_CHARS = 1500
+
     async def _generate_serial_candidate(
         self,
         question: str,
@@ -57124,9 +57669,16 @@ class HypothesisForge:
         label: str,
         unexplored: Optional[List[str]] = None,
         guidance: str = "",
+        rejected: Optional[List[str]] = None,
     ) -> Optional[Tuple[str, float, str]]:
         """
         Generate ONE candidate hypothesis, informed by prior failures.
+
+        `rejected` are the candidates this slot already proposed and lost
+        to a collision: named back so a retry is a different prompt. Round
+        33's third slot asked twice in the same words, the second answer
+        came from the call cache, collided again, and the slot was
+        forfeited without a second attempt having been made.
 
         The exclusion list carries one-line mechanism summaries of the
         run's sealed dossiers plus the era-filtered graveyard, so each
@@ -57191,10 +57743,73 @@ class HypothesisForge:
                 )
         except Exception:
             _known = ""
+        # What the investigation found, not only the names it read. Round
+        # 33's third turn: the steps had found that call_llm adds to `split`
+        # only when _split_turn_context returns a split; the generator saw
+        # the names alone, anchored on the symbol the question named, and
+        # proposed the same refuted mechanism twice. Round 34 showed only
+        # confirmed claims as facts and showed none: the forge runs before
+        # the verify step, so at this point almost nothing is checked yet.
+        # So the steps' findings come too, marked as not yet checked: a
+        # confirmed one first ("✓"), then a reported one whose cited names
+        # all exist ("?"). Refuted, inferred and anchorless ones are left
+        # out. Capped, so the prompt stays short.
+        _facts = ""
+        try:
+            _seen: List[str] = []
+            _ranked: List[Tuple[int, str]] = []
+            for _c in getattr(self._f._agentic._ledger, "claims", []) or []:
+                _v = getattr(_c, "verification", "") or ""
+                if _v in ("refuted", "unoperationalizable", "inference"):
+                    continue
+                if getattr(_c, "invalid_qids", None):
+                    continue
+                _b = AgenticEvidenceLedger.bucket_of(_c)
+                if _v == "confirmed" and _b in ("hard", "structural"):
+                    _rank, _mark = (0 if _b == "hard" else 1), "✓"
+                elif not _v and getattr(_c, "valid_qids", None) and _b != "blind":
+                    _rank, _mark = 2, "?"
+                else:
+                    continue
+                _t = " ".join(str(_c.text or "").split())
+                if not _t or _t in _seen:
+                    continue
+                _seen.append(_t)
+                _ranked.append((_rank, f"{_mark} {_t[:200]}"))
+            _ranked.sort(key=lambda _x: _x[0])
+            _keep: List[str] = []
+            _size = 0
+            for _, _t in _ranked:
+                if len(_keep) >= self._GEN_FACTS_MAX or (
+                    _size + len(_t) > self._GEN_FACTS_CHARS
+                ):
+                    break
+                _keep.append(_t)
+                _size += len(_t)
+            if _keep:
+                _facts = (
+                    "\nWhat this investigation found so far — ✓ verified "
+                    "against the code, ? reported by its steps and not yet "
+                    "checked. Your mechanism must be consistent with every ✓, "
+                    "and is best built from these findings:\n"
+                    + "\n".join(f"- {_t}" for _t in _keep)
+                    + "\n"
+                )
+        except Exception:
+            _facts = ""
+        _rej = ""
+        if rejected:
+            _rej = (
+                "\nYou already proposed these, and each restates a mechanism "
+                "already forged — do NOT propose them or a rewording of "
+                "them:\n" + "\n".join(f"- {_r[:200]}" for _r in rejected[-3:]) + "\n"
+            )
         prompt = (
             f"Question under investigation:\n{question[:400]}\n"
             + _known
+            + _facts
             + _excl
+            + _rej
             + _comp
             + _guid
             + "\nPropose ONE falsifiable hypothesis about the root "
@@ -57826,10 +58441,8 @@ class HypothesisForge:
                 )
             _assump = list(getattr(self._f, "_preplanner_assumptions", []) or [])[:4]
             _assump_blk = ""
-            if (
-                _cycle == 1
-                and _assump
-                and not getattr(self._f, "_preplanner_assumptions_tested", False)
+            if _cycle == 1 and _assump and not getattr(
+                self._f, "_preplanner_assumptions_tested", False
             ):
                 # Once per turn, for the first hypothesis that takes them:
                 # the claim the pre-planner's status no longer makes.
@@ -57928,6 +58541,15 @@ class HypothesisForge:
                     model_override=self._f.valves.cot_model_level3,
                     label=f"{label}_forge_c{_cycle}",
                     reasons_about_code=True,
+                    # The JSON contract enforced by the server, not only
+                    # asked for. Round 33: three of six cycles in one turn
+                    # came back as markdown prose opening with a turn mark
+                    # ("[T12]\n\n## Analysis") — the call carries Block A,
+                    # whose history opens every answer with [Tn], and the
+                    # model without thinking answered as the chat would.
+                    # Nothing parsed: one hypothesis died unfounded, another
+                    # lost its second cycle and won on two predictions.
+                    response_format={"type": "json_object"},
                     **_kw,
                 )
             except Exception as _e:
@@ -58273,7 +58895,8 @@ class HypothesisForge:
                     "VERDICT: NOT ESTABLISHED — the results fit the "
                     "hypothesis, but none of them confirms the step its "
                     "cause rests on.\n"
-                    "VERDICT: REFUTED — a result contradicts that step." + _refuted_note
+                    "VERDICT: REFUTED — a result contradicts that step."
+                    + _refuted_note
                 )
                 try:
                     _an = await self._f._llm_orchestrator.call_llm(
@@ -58288,6 +58911,7 @@ class HypothesisForge:
                         label=f"{label}_analyze_c{_cycle}",
                         reasons_about_code=_reads_only_its_prompt(self._f),
                         enable_thinking=True,
+                        thinking_budget=_THINK_BUDGET_FORGE_ANALYSIS,
                     )
                 except Exception as _e_an:
                     _an = ""
@@ -58968,6 +59592,7 @@ class HypothesisForge:
             # generator may ignore it; no candidate is ever forced.
             _guidance = _counterfactual
             _counterfactual = ""
+            _rejected: List[str] = []  # this slot's collided candidates
             while _cand is None:
                 # Region: source — queue first, generation after
                 if _queue:
@@ -58985,6 +59610,7 @@ class HypothesisForge:
                         f"{label}_gen_s{_slot}a{_gen_attempts}",
                         unexplored=_compass,
                         guidance=_guidance,
+                        rejected=_rejected,
                     )
                     if _gen is None:
                         continue
@@ -59031,6 +59657,8 @@ class HypothesisForge:
                         f"sealed/buried mechanism — discarded "
                         f"('{_cand[:60]}')"
                     )
+                    if _cand not in _rejected:
+                        _rejected.append(_cand)
                     _cand = None
                     continue
                 # Region: groundedness — generated candidates only
@@ -59194,11 +59822,9 @@ class HypothesisForge:
                 _ruled_out(
                     _dossier.hypothesis,
                     _dossier.cause_of_death or _dossier.status,
-                    (
-                        _dossier.refuted_claims
-                        if _dossier.cause_of_death == "falsified"
-                        else []
-                    ),
+                    _dossier.refuted_claims
+                    if _dossier.cause_of_death == "falsified"
+                    else [],
                 )
             )
         if _collision_count:
@@ -60533,7 +61159,11 @@ class HypothesisForge:
                         int(d.refuted_by_graph),
                         int(d.refuted_by_contract),
                         int(d.refuted_by_judge),
-                        (float(d.bayes_posterior) if d.bayes_posterior >= 0 else None),
+                        (
+                            float(d.bayes_posterior)
+                            if d.bayes_posterior >= 0
+                            else None
+                        ),
                         int(d.bayes_rank),
                         float(d.bayes_p_none) if d.bayes_p_none >= 0 else None,
                     ),
@@ -66691,7 +67321,9 @@ class SystemPromptBuilder:
                         selected.append(
                             (
                                 prio,
-                                self._f._tokens.truncate_text_to_tokens(text, avail - 8)
+                                self._f._tokens.truncate_text_to_tokens(
+                                    text, avail - 8
+                                )
                                 + "\n[truncated]",
                             )
                         )
@@ -68478,7 +69110,9 @@ class MessageAssembler:
                 + (
                     f"{_info['kept']} of {_info['bodies']} Block B bodies kept, "
                     f"{len(_gone)} left out before fitting ({_info['chars']} "
-                    f"chars): " + ", ".join(_gone[:8]) + ("…" if len(_gone) > 8 else "")
+                    f"chars): "
+                    + ", ".join(_gone[:8])
+                    + ("…" if len(_gone) > 8 else "")
                     if _gone
                     else f"no body to leave out ({_info['reason'] or 'all used'})"
                 )
@@ -73942,6 +74576,42 @@ class InletOrchestrator:
     # 8. Make inlet messages available for the outlet (for background tasks)
     # ═══════════════════════════════════════════════════════════════════════════
 
+    def _restore_history_swaps(self, messages: list, pstate: Dict[str, Any]) -> None:
+        """Put the plugin's version back where the history keeps the model's.
+
+        An answer the outlet cut (Filter._cut_answer_preamble) is still stored
+        as the model wrote it: the host keeps the streamed copy. Every turn
+        swaps any assistant message still carrying a recorded text
+        (_record_history_swap) for the version recorded with it, before the
+        content is hashed, repaired or indexed. Edits `messages` in place.
+        Never raises.
+        """
+        try:
+            _swaps = pstate.get("_history_swaps")
+            if not isinstance(_swaps, dict) or not _swaps:
+                return
+            _n = 0
+            for _m in messages:
+                if not (
+                    isinstance(_m, dict)
+                    and _m.get("role") == "assistant"
+                    and isinstance(_m.get("content"), str)
+                ):
+                    continue
+                _to = _swaps.get(
+                    hashlib.md5(_m["content"].encode()).hexdigest()[:16]
+                )
+                if _to and _m["content"] != _to:
+                    _m["content"] = _to
+                    _n += 1
+            if _n:
+                self._f._log_debug(
+                    f"✂️ {_n} answer(s) in the history restored to the cut "
+                    f"version (preamble taken out)"
+                )
+        except Exception:
+            pass
+
     async def process_prev_assistant_turn(
         self, messages: list, project_id: str, state, uncompleted: bool = False
     ) -> None:
@@ -74007,6 +74677,7 @@ class InletOrchestrator:
         # coupling for themselves.
         if last_assistant is None or asst_rev_idx is None:
             return
+        self._restore_history_swaps(messages, pstate)
 
         history_through_assistant = messages[: len(messages) - asst_rev_idx]
 
@@ -74910,16 +75581,17 @@ class Valves(BaseModel):
         description=(
             "Global three-state switch for reasoning/thinking. 'auto' "
             "(default): thinking is opt-in — only the calls that declare "
-            "enable_thinking=True think (the forge's analysis step, the "
-            "answer outline and the conclusion rewrite), and only while "
-            "they go out with a system message of their own: Qwen4 "
-            "writes the effort at token 0, so a call on the turn prefix "
-            "would re-prefill all of it. Every other call is sent with "
-            "thinking explicitly off, whatever the server's default. The "
-            "final answer follows the same rule (_set_answer_thinking): "
-            "it thinks on agentic turns, whose answer isolate_final_answer "
-            "cuts loose from the prefix. 'on' (synonyms: true/1/yes): "
-            "every call_llm() invocation thinks, prefix or not — note "
+            "enable_thinking=True think (the forge's judge and analysis "
+            "step, the answer outline and the conclusion rewrite), each "
+            "within the reasoning budget it declares, and only while they "
+            "go out with a system message of their own: Qwen4 writes the "
+            "effort at token 0, so a call on the turn prefix would "
+            "re-prefill all of it. Every other call is sent with thinking "
+            "explicitly off, whatever the server's default, and so is the "
+            "final answer (_set_answer_thinking), which copies a draft "
+            "those calls already reasoned. 'on' (synonyms: true/1/yes): "
+            "every call_llm() invocation thinks, prefix or not, and so "
+            "does the answer — note "
             "this forces thinking even on JSON-contract calls, which can "
             "hurt structured parsing and eat token caps. 'off' "
             "(synonyms: false/0/no): no auxiliary call thinks, and "
@@ -74933,24 +75605,29 @@ class Valves(BaseModel):
     )
 
     llm_reasoning_effort: str = Field(
-        default="low",
+        default="high",
         description=(
             "Effort a thinking call asks for, sent as chat_template_kwargs "
             "reasoning_effort with enable_thinking=true (llama.cpp only). "
-            "Qwen4 accepts 'low', 'high' (its default) and 'xhigh'; 'low' "
-            "keeps the scratchpad brief. Empty or 'off' = no call thinks. "
-            "Applies to call_llm() and to the final answer alike."
+            "Qwen4 accepts 'low', 'high' (its default) and 'xhigh'. The "
+            "reasoning budgets bound what any of them costs a call. Empty "
+            "or 'off' = no call thinks."
         ),
     )
 
-    llm_thinking_token_allowance: int = Field(
-        default=4096,
+    llm_thinking_budget: int = Field(
+        default=_THINKING_BUDGET_FALLBACK,
         description=(
-            "Tokens added to a thinking call's max_tokens. llama.cpp counts "
-            "the reasoning against n_predict, so the 700-token cap of the "
-            "conclusion rewrite would be spent before the paragraph starts "
-            "and the empty answer retried. Uncapped calls stay uncapped. "
-            "0 = no allowance."
+            "Reasoning budget, in tokens, of a thinking call whose call "
+            "site declares none (llm_thinking_mode 'on' forces thinking on "
+            "every call, and on the answer). The thinking call sites "
+            "declare their own: forge judge 3072, forge analysis 1536, "
+            "outline 2048, conclusion rewrite 768. Sent as "
+            "reasoning_budget_tokens: when it runs out, llama.cpp closes "
+            "the thinking with a sentence and the model answers from what "
+            "it has reasoned. The call's max_tokens grows by the budget, "
+            "since the reasoning counts against it. A value of 0 or less "
+            "falls back to 2048: a thinking call always has a cap."
         ),
     )
 
@@ -75426,7 +76103,7 @@ class Valves(BaseModel):
         default=True,
         description=(
             "Seed the symbols whose string literals hold text the question "
-            'quotes («…», "…", `…`, [TAG]): a log line or a reason the '
+            "quotes («…», \"…\", `…`, [TAG]): a log line or a reason the "
             "program printed leads to the code that prints it. A text more "
             "than three symbols print seeds nothing."
         ),
@@ -79415,7 +80092,9 @@ class Filter:
                     return 0
                 return len(_tok.encode(_text)) if _tok else len(_text) // 4
 
-            _key = hashlib.md5((block_a or "").encode("utf-8", "replace")).hexdigest()
+            _key = hashlib.md5(
+                (block_a or "").encode("utf-8", "replace")
+            ).hexdigest()
             _kept = getattr(self, "_block_a_tokens_kept", None) or ("", 0)
             if _kept[0] != _key:
                 _kept = (_key, _n(block_a or ""))
@@ -79456,7 +80135,8 @@ class Filter:
                 _cited.update(_qs)
                 if getattr(_c, "claim_kind", "") == "structural":
                     _structural.append(
-                        str(getattr(_c, "subject", "") or "") or (_qs[0] if _qs else "")
+                        str(getattr(_c, "subject", "") or "")
+                        or (_qs[0] if _qs else "")
                     )
             self._turn_use = {
                 "targets": _targets,
@@ -79563,11 +80243,9 @@ class Filter:
             _parts = [
                 _zone("map", "map", ", only there"),
                 _zone("Block B", "block_b", f", {_pres.get('block_b', 0)} bodies"),
-                (
-                    _zone("hub", "hub", f", {_pres.get('hub', 0)} bodies")
-                    if getattr(self.valves, "enable_hub_bodies_tier", False)
-                    else "hub off"
-                ),
+                _zone("hub", "hub", f", {_pres.get('hub', 0)} bodies")
+                if getattr(self.valves, "enable_hub_bodies_tier", False)
+                else "hub off",
                 f"plan targets {_c.get('targets', 0)} "
                 f"({_c.get('targets_map', 0)} only in the map)",
                 f"structural claims {_c.get('structural', 0)} "
@@ -79837,7 +80515,9 @@ class Filter:
             ),
         )
 
-    def _note_evidence_output(self, label: str, content: str, prompt: str = "") -> None:
+    def _note_evidence_output(
+        self, label: str, content: str, prompt: str = ""
+    ) -> None:
         """
         Keep what an investigating agent produced, for the answer prompt.
 
@@ -80551,6 +81231,8 @@ class Filter:
             # id (e.g. 'llamacpp/<name>' in aux calls vs '<name>' in body).
             self._main_model_this_turn = str((body or {}).get("model") or "").strip()
             self._align_reject_logged_this_turn = False
+            # Before any exit: each one hands the host an answer to write.
+            self._set_answer_thinking(body)
             # Agent forensics belong to ONE turn. Cleared here rather
             # than after writing, because the write happens on a path
             # that several inlet exits skip — a turn served from cache
@@ -80675,10 +81357,14 @@ class Filter:
             self._serial_contradicted = ""
             self._serial_winner_corroboration = None
             self._serial_eliminated_accounts = []
+            self._forge_refuted_claims = []
             self._serial_account_tally = (0, 0, 0)
             self._serial_unestablished = []
             self._conclusion_no_cause_lead = ""
+            self._conclusion_refuted = []
             self._answer_offered_headings = ()
+            self._ack_stream_text = ""
+            self._ack_stream_sent = False
             _lf = getattr(self, "_llm_failures_this_turn", None) or {}
             if _lf.get("count"):
                 self._log_debug(
@@ -81245,6 +81931,14 @@ class Filter:
                     pstate_local["_last_silent_ack_hash"] = hashlib.md5(
                         response.encode()
                     ).hexdigest()[:12]
+                    # Streamed as the line itself, whatever the model writes:
+                    # asked to echo it, a model without thinking wrote a
+                    # paragraph about "a status line" instead (round 33), and
+                    # an outlet's replace does not stick — the host keeps the
+                    # copy the stream built (round 34). Filter.stream rewrites
+                    # the deltas.
+                    self._ack_stream_text = response
+                    self._ack_stream_sent = False
 
                     # Third instance of the idiom _deliver_command_response
                     # was written to retire, and the only one still using it.
@@ -81486,9 +82180,6 @@ class Filter:
                     messages, _cached_text
                 )
                 body["messages"] = messages
-                # The host is asked to echo the cached text: nothing to
-                # reason about.
-                self._set_answer_thinking(body, may_think=False)
                 _inlet_timing("total_inlet (end-to-end)", inlet_start)
                 # Sealed like any other turn, so the outlet reports it and
                 # a run's [METRICS-TURN] lines count every question asked.
@@ -81501,7 +82192,6 @@ class Filter:
                 return body
 
             body["messages"] = messages
-            self._set_answer_thinking(body)
 
             _inlet_timing("total_inlet (end-to-end)", inlet_start)
             self._seal_answer_handoff()
@@ -81806,82 +82496,61 @@ class Filter:
         except Exception as _e_conf:
             self._log_debug(f"outlet: confidence footer skipped ({_e_conf!r})")
 
-    def _set_answer_thinking(self, body: dict, may_think: bool = True) -> None:
-        """Say in the request whether the final answer thinks.
+    def _set_answer_thinking(self, body: dict) -> None:
+        """Say in the request that the final answer does not think.
 
-        The answer is OpenWebUI's call, not call_llm's, so the policy is
+        The answer is OpenWebUI's call, not call_llm's, so the switch is
         written into the body the inlet hands back: chat_template_kwargs,
         which OpenWebUI forwards untouched to an OpenAI-compatible backend
         (a model's own custom params, applied after the inlet, would win).
-        Explicit both ways: a body that says nothing thinks at whatever the
-        server defaults to, and without --reasoning off that is Qwen4's
-        'high'.
+        Written at the inlet's entry, so every exit carries it — the
+        composed answer, a cached one, a command's or an ingestion's
+        acknowledgement: a body that says nothing thinks at the server's
+        default, and without --reasoning off that is Qwen4's 'high' (the
+        first acknowledgement of 10 December thought at it).
 
-        It thinks under the rule call_llm applies to its own calls: only
-        when the answer goes out with a system message of its own. On
-        agentic turns isolate_final_answer cuts the map out and the answer
-        reads ~16k tokens of its own; a thinking answer there pays only for
-        its scratchpad. Any other answer carries the turn prefix, and the
-        effort Qwen4 writes at token 0 would re-prefill all of it (~115k
-        tokens). A thinking answer samples with _THINKING_SAMPLER.
-        llama.cpp only, like the shared client's switch; nothing is written
-        for another backend. Never raises.
+        Nothing is left to reason by then. The outline and the conclusion
+        rewrite reasoned the answer, and the host copies the draft the
+        workspace hands it: on 10 December the answer's own reasoning said
+        "So I just reproduce it", 541 and 725 tokens a turn, and the copy
+        was sampled at temperature 1.0. llm_thinking_mode 'on' is the
+        operator's override: the answer thinks then too, at
+        llm_reasoning_effort, within llm_thinking_budget and with
+        _THINKING_SAMPLER. llama.cpp only, like the shared client's
+        switch; nothing is written for another backend. Never raises.
         """
         try:
             if get_model_backend(str(getattr(self.valves, "llm_model", "") or "")) != (
                 "llamacpp"
             ):
                 return
-            _mode = (
-                str(getattr(self.valves, "llm_thinking_mode", "auto")).strip().lower()
-            )
+            _mode = str(getattr(self.valves, "llm_thinking_mode", "auto")).strip().lower()
             _effort = (
-                str(getattr(self.valves, "llm_reasoning_effort", "low") or "")
+                str(getattr(self.valves, "llm_reasoning_effort", "high") or "")
                 .strip()
                 .lower()
             )
-            _system = next(
-                (
-                    str(m.get("content") or "")
-                    for m in body.get("messages") or []
-                    if isinstance(m, dict) and m.get("role") == "system"
-                ),
+            _think = _mode in ("on", "true", "1", "yes") and _effort not in (
                 "",
-            )
-            _on_prefix = any(
-                _p and _system.startswith(_p)
-                for _p in (
-                    getattr(self, "_prefix_invariant", "") or "",
-                    getattr(self, "_prelim_system_this_turn", "") or "",
-                )
-            )
-            _think = (
-                may_think
-                and _effort not in ("", "off", "none")
-                and _mode not in ("off", "false", "0", "no")
-                and (_mode in ("on", "true", "1", "yes") or not _on_prefix)
+                "off",
+                "none",
             )
             _kw = body.get("chat_template_kwargs")
             _kw = dict(_kw) if isinstance(_kw, dict) else {}
             _kw.pop("reasoning_effort", None)
             if _think:
+                _budget = _thinking_budget(None, self.valves)
                 _kw.update({"enable_thinking": True, "reasoning_effort": _effort})
                 body.update(_THINKING_SAMPLER)
+                body.update(_thinking_budget_fields(_budget))
             else:
                 _kw["enable_thinking"] = False
             body["chat_template_kwargs"] = _kw
             self._log_debug(
-                "🧠 Answer: "
-                + (
-                    f"thinks at effort {_effort} (own system, {len(_system)} chars)"
-                    if _think
-                    else "no thinking — "
-                    + (
-                        "echoed text"
-                        if not may_think
-                        else "carries the turn prefix" if _on_prefix else "switched off"
-                    )
-                )
+                f"🧠 Answer: thinks at effort {_effort}, budget {_budget} tokens "
+                f"(llm_thinking_mode 'on')"
+                if _think
+                else "🧠 Answer: no thinking (sent explicitly)"
             )
         except Exception as _e:
             self._log_debug(f"🧠 Answer: thinking switch not written ({_e!r})")
@@ -81979,7 +82648,9 @@ class Filter:
             )
             _pid, _started = getattr(self, "_inlet_handoff_turn", ("", 0.0))
             if _started:
-                self._record_metric("turn_answer", (round(_elapsed, 3), _pid, _started))
+                self._record_metric(
+                    "turn_answer", (round(_elapsed, 3), _pid, _started)
+                )
             _answer, _question = "", ""
             _msgs = list((body or {}).get("messages") or [])
             for _msg in reversed(_msgs):
@@ -82021,8 +82692,7 @@ class Filter:
                 return
             self._inlet_handoff_ts = None
             _msgs = [
-                _m
-                for _m in list((body or {}).get("messages") or [])
+                _m for _m in list((body or {}).get("messages") or [])
                 if isinstance(_m, dict)
             ]
             _answer = ""
@@ -82295,6 +82965,97 @@ class Filter:
         except Exception as _e:
             self._log_debug(f"outlet: reasoning not put back ({_e!r})")
 
+    def _cut_answer_preamble(self, body: dict) -> None:
+        """Take out what the answer wrote before the heading it was told to
+        open with, and keep the cut version for the history.
+
+        An outlined answer is told to begin with its first heading, exactly
+        ("HOW YOUR ANSWER OPENS"). Round 34's third answer began with ~600
+        tokens of English reasoning instead ("Let me trace through the code
+        carefully…") and wrote its sections after it. Only on a turn that
+        offered headings, only when the first heading of the answer is one of
+        them and nothing before it is a heading: text above an answer's own
+        first section is that preamble. The reader's copy is replaced
+        (_seal_live_answer, which follows) and the history gets the cut
+        answer (_record_history_swap). Never raises.
+        """
+        try:
+            _offered = {
+                str(_h).strip().strip("#*- ").strip()
+                for _h in (getattr(self, "_answer_offered_headings", None) or ())
+                if str(_h).strip()
+            }
+            if not _offered:
+                return
+            _last = next(
+                (
+                    _m
+                    for _m in reversed(body.get("messages") or [])
+                    if isinstance(_m, dict) and _m.get("role") == "assistant"
+                ),
+                None,
+            )
+            if _last is None or not isinstance(_last.get("content"), str):
+                return
+            _lines = _last["content"].split("\n")
+            _at = next(
+                (_i for _i, _l in enumerate(_lines) if re.match(r"^\s*#{1,6}\s", _l)),
+                -1,
+            )
+            if _at <= 0:
+                return
+            if _lines[_at].strip().strip("#*- ").strip().split(":")[0] not in _offered:
+                return
+            _pre = "\n".join(_lines[:_at]).strip()
+            if not _pre:
+                return
+            _was = _last["content"]
+            _cut = "\n".join(_lines[_at:])
+            _last["content"] = _cut
+            try:
+                _pstate = self._project_state_manager.get_pstate(
+                    self._inlet_orch.get_project_id()
+                )
+                _record_history_swap(_pstate, _was, _cut)
+            except Exception:
+                pass
+            self._bump_turn_metric("answer_preamble_cut")
+            self._log_debug(
+                f"✂️ Answer: {len(_pre)} chars written before its opening heading "
+                f"«{_lines[_at].strip()[:40]}» — cut from the reader's copy and "
+                f"the history"
+            )
+        except Exception:
+            pass
+
+    def stream(self, event: dict) -> dict:
+        """Make a silent ingestion's streamed answer the line the plugin built.
+
+        The host builds the message the reader keeps — and saves — from the
+        streamed deltas: an outlet's edits are discarded and its replace was
+        overwritten (round 34). On the ingestion turn only, armed by the
+        inlet (_ack_stream_text) and disarmed by the next inlet and by the
+        outlet: the first content delta carries the whole line, every later
+        one is emptied. Every other turn passes through untouched. Never
+        raises: the event as it came.
+        """
+        _ack = getattr(self, "_ack_stream_text", "")
+        if not _ack:
+            return event
+        try:
+            for _ch in event.get("choices") or []:
+                _d = _ch.get("delta") if isinstance(_ch, dict) else None
+                if not isinstance(_d, dict) or not isinstance(_d.get("content"), str):
+                    continue
+                if not getattr(self, "_ack_stream_sent", False):
+                    _d["content"] = _ack
+                    self._ack_stream_sent = True
+                else:
+                    _d["content"] = ""
+        except Exception:
+            pass
+        return event
+
     async def _seal_live_answer(
         self, body: dict, emitter: Any, reasoning_head: str = ""
     ) -> None:
@@ -82484,7 +83245,9 @@ class Filter:
             if not getattr(self.valves, "agentic_run_shown_tests", True):
                 return
             _m = getattr(self, "_turn_metrics", None) or {}
-            if not int(_m.get("pipeline", 0) or 0) or int(_m.get("from_cache", 0) or 0):
+            if not int(_m.get("pipeline", 0) or 0) or int(
+                _m.get("from_cache", 0) or 0
+            ):
                 return
             _last = next(
                 (
@@ -83055,7 +83818,9 @@ class Filter:
                 None,
             )
             _text = (_last or {}).get("content") or ""
-            _heads = {_tbl["proceed"].casefold() for _tbl in _SECTION_HEADINGS.values()}
+            _heads = {
+                _tbl["proceed"].casefold() for _tbl in _SECTION_HEADINGS.values()
+            }
             _body, _in = [], False
             for _l in str(_text).split("\n"):
                 _h = _l.strip().strip("# *").strip().casefold()
@@ -83462,6 +84227,8 @@ class Filter:
         # turn), so a later non-pipeline turn cannot inherit a stale
         # record from an earlier question.
         # ------------------------------------------------------------------
+        self._ack_stream_text = ""
+        self._cut_answer_preamble(body)
         await self._seal_live_answer(body, __event_emitter__, _reasoning_head)
         _tests_note = ""
         try:
