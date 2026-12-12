@@ -352,7 +352,8 @@ class SearxngEngineHealth:
             (key for key in _ENGINE_BAN_POLICY if key.lower() in reason.lower()), None
         )
         state = self.engines.setdefault(
-            name, {"reason": None, "kind": None, "strikes": 0, "until": 0.0, "errors": 0}
+            name,
+            {"reason": None, "kind": None, "strikes": 0, "until": 0.0, "errors": 0},
         )
         if state["until"] > now:
             # Already blocked: a query sent before the block started, or
@@ -367,7 +368,10 @@ class SearxngEngineHealth:
             if state["errors"] < _ENGINE_TRANSIENT_LIMIT:
                 return None
             state.update(
-                reason=reason, kind="pause", until=now + _ENGINE_TRANSIENT_PAUSE, errors=0
+                reason=reason,
+                kind="pause",
+                until=now + _ENGINE_TRANSIENT_PAUSE,
+                errors=0,
             )
             return (
                 f"⏸️ SearXNG engine '{name}' paused for {_format_duration(_ENGINE_TRANSIENT_PAUSE)} "
@@ -484,7 +488,9 @@ class _SearchTurn:
         self.calls += 1
         return None
 
-    def record(self, key: str, has_query: bool, useful: bool, max_fruitless: int) -> bool:
+    def record(
+        self, key: str, has_query: bool, useful: bool, max_fruitless: int
+    ) -> bool:
         """Store a call's outcome; True when this outcome closes searching for the turn."""
         self.requests[key] = useful
         if has_query and not useful:
@@ -493,14 +499,19 @@ class _SearchTurn:
         return False
 
 
-def _search_turn(chat_id: Optional[str], message_id: Optional[str]) -> Optional[_SearchTurn]:
+def _search_turn(
+    chat_id: Optional[str], message_id: Optional[str]
+) -> Optional[_SearchTurn]:
     """The ledger entry of the current turn, or None when Open WebUI gave no ids."""
     if not chat_id or not message_id:
         return None
     now = time.time()
     while _TURN_LEDGER:
         oldest_key, oldest = next(iter(_TURN_LEDGER.items()))
-        if now - oldest.touched <= _TURN_LEDGER_TTL and len(_TURN_LEDGER) < _TURN_LEDGER_MAX:
+        if (
+            now - oldest.touched <= _TURN_LEDGER_TTL
+            and len(_TURN_LEDGER) < _TURN_LEDGER_MAX
+        ):
             break
         del _TURN_LEDGER[oldest_key]
     key = (str(chat_id), str(message_id))
@@ -533,6 +544,7 @@ def _turn_refusal_message(kind: str, max_fruitless: int, max_calls: int) -> str:
         f"Error: the limit of {max_calls} calls of this tool per turn was reached, so "
         "this call was not run. Answer the user now with the results you already have."
     )
+
 
 # Local tiktoken cache (fallback)
 _TIKTOKEN_CACHE_LOCAL: dict = {}
@@ -568,17 +580,72 @@ _EMBEDDER_LOCK = threading.Lock()
 
 _QUERY_STOPWORDS = frozenset(
     {
-        "de", "la", "el", "los", "las", "del", "en", "y", "o", "un", "una",
-        "the", "of", "and", "or", "a", "an", "is", "que", "se", "su", "con",
-        "por", "para", "al", "lo", "como", "sin", "sobre", "entre", "hacia",
-        "hasta", "desde", "durante", "mediante",
+        "de",
+        "la",
+        "el",
+        "los",
+        "las",
+        "del",
+        "en",
+        "y",
+        "o",
+        "un",
+        "una",
+        "the",
+        "of",
+        "and",
+        "or",
+        "a",
+        "an",
+        "is",
+        "que",
+        "se",
+        "su",
+        "con",
+        "por",
+        "para",
+        "al",
+        "lo",
+        "como",
+        "sin",
+        "sobre",
+        "entre",
+        "hacia",
+        "hasta",
+        "desde",
+        "durante",
+        "mediante",
     }
 )
 _LEXICAL_STOPWORDS = _QUERY_STOPWORDS | frozenset(
     {
-        "to", "in", "on", "for", "with", "by", "at", "from", "as", "are", "be",
-        "was", "it", "this", "that", "what", "how", "es", "son", "le", "les",
-        "mas", "pero", "sus", "este", "esta", "esto",
+        "to",
+        "in",
+        "on",
+        "for",
+        "with",
+        "by",
+        "at",
+        "from",
+        "as",
+        "are",
+        "be",
+        "was",
+        "it",
+        "this",
+        "that",
+        "what",
+        "how",
+        "es",
+        "son",
+        "le",
+        "les",
+        "mas",
+        "pero",
+        "sus",
+        "este",
+        "esta",
+        "esto",
     }
 )
 _LEXICAL_WORD_RE = re.compile(r"\w+")
@@ -638,8 +705,7 @@ def _bm25_scores(
         df.update(set(terms))
     unique_query = set(query_terms)
     idf = {
-        t: math.log(1.0 + (n_docs - df[t] + 0.5) / (df[t] + 0.5))
-        for t in unique_query
+        t: math.log(1.0 + (n_docs - df[t] + 0.5) / (df[t] + 0.5)) for t in unique_query
     }
     scores = []
     for terms in docs_terms:
@@ -671,7 +737,9 @@ def _text_passages(text: str, size: int) -> List[str]:
     return passages
 
 
-def _relevance_fragment(item: dict, query: str, size: int = _RELEVANCE_PASSAGE_CHARS) -> str:
+def _relevance_fragment(
+    item: dict, query: str, size: int = _RELEVANCE_PASSAGE_CHARS
+) -> str:
     """What the relevance judge sees of a page: its title and its passage closest to the query.
 
     A page often starts with navigation, a table of contents or metadata
@@ -739,6 +807,44 @@ class ResearchCrawlMode:
 
 
 class Tools:
+    """Open WebUI tool: web search plus page crawling, returning page text to the model.
+
+    Entry point: `search_and_crawl`, the only public method (Open WebUI exposes
+    every public method as a tool). One call runs these stages, in this order:
+
+    1. Turn ledger (`search_and_crawl`): refuse a request already run in this
+       turn, or any call once the turn has spent its budget, so the model cannot
+       loop on searches.
+    2. `_search_and_crawl`, the body:
+       a. No query: fetch the given `urls` directly and return them (raw files
+          over HTTP, pages through Crawl4AI); no search and no relevance judge.
+       b. `_prepare_search_urls`: query -> ordered URL list. Search (SearXNG
+          and/or Open WebUI native), domain/static/HTTP checks, lexical or
+          semantic ranking (list order becomes the crawl rank), drop URLs the
+          cache filter rejected before, then the LLM URL filter (URL + title).
+       c. Raw source files (GitHub blobs, .py, .json, ...) are fetched as text;
+          the remaining URLs are crawled.
+       d. Round loop (one round unless MAX_REFINEMENT_ROUNDS > 0): normal crawl
+          (`_run_normal_crawl`) or link-following research crawl
+          (`_run_research_crawl`), then the relevance judge
+          (`_evaluate_content_relevance`) drops pages that do not address the
+          query. Extra rounds search again with a reformulated query.
+       e. Normalise, deduplicate, show media, return the items.
+    3. `_emit_sources`: one citation per returned page, so the sources the user
+       sees are exactly the pages the model read.
+    4. Ledger record: a call without useful results counts toward closing the turn.
+
+    Crawling (`_crawl_urls_with_cache`): cached URLs are served as their best
+    chunks; the rest get a token budget that decays with rank
+    (`_compute_token_budget`), are crawled in parallel batches through Crawl4AI
+    (`_crawl_url`), trimmed to that budget (`_process_single_page`) and cached.
+    The cache filter LLM then marks irrelevant chunks and excludes useless URLs
+    from later searches; it never changes what the current call returns.
+
+    Side LLM calls in a default search: homonym detection (cached per query),
+    the URL filter and the relevance judge (one call per 10 URLs or items each),
+    and the cache filter (one per crawled page). Query expansion and reformulation are off by default.
+    """
 
     class Valves(BaseModel):
         INITIAL_RESPONSE: str = Field(
@@ -839,7 +945,10 @@ class Tools:
         CACHE_TTL_HOURS: int = Field(default=6, ge=1)
         CHROMA_DB_PATH: str = Field(default="./chroma_cache")
         LLM_BASE_URL: str = Field(default="http://host.docker.internal:8080")
-        LLM_API_TOKEN: str = Field(default="")
+        LLM_API_TOKEN: str = Field(
+            default="",
+            description="Bearer token for the inference API. Leave empty to use the LLM_API_TOKEN environment variable of the Open WebUI container, or for an unauthenticated local server.",
+        )
         LLM_PROVIDER: str = Field(
             default="llamacpp/Kwaipilot_KAT-Coder-V2.5-Dev-APEX-MTP-I-Compact-v2D-lite"
         )
@@ -1039,9 +1148,7 @@ class Tools:
         if max_chars > 0:
             texts = [t[:max_chars] for t in texts]
         embedder = self._get_embedder()
-        return await asyncio.to_thread(
-            embedder.encode, texts, convert_to_numpy=True
-        )
+        return await asyncio.to_thread(embedder.encode, texts, convert_to_numpy=True)
 
     def _get_chroma_client(self):
         if _SHARED_RESOURCES_AVAILABLE:
@@ -1168,7 +1275,9 @@ class Tools:
         logger.info(f"  - ChromaDB path: {self.valves.CHROMA_DB_PATH}")
 
         if not self.valves.USE_EMBEDDINGS:
-            logger.info("  - Embeddings: off (lexical BM25; the embedder is never loaded)")
+            logger.info(
+                "  - Embeddings: off (lexical BM25; the embedder is never loaded)"
+            )
         elif self.valves.PRELOAD_EMBEDDER:
             try:
                 _ = self._get_embedder()
@@ -1219,6 +1328,9 @@ class Tools:
     # region ── Content Helpers ────────────────────────────────────────────────
 
     def _normalize_content(self, content_items: List[Any]) -> List[dict]:
+        """Flatten crawled content into a list of {"topic", "summary"} items,
+        keeping "source" when present; strings and nested lists are unwrapped.
+        """
         normalized = []
         for item in content_items:
             if isinstance(item, dict):
@@ -1632,6 +1744,7 @@ class Tools:
     async def _truncate_content(
         self, content: str, max_tokens: int, model: str = "gpt-4"
     ) -> str:
+        """Truncate text to `max_tokens` tokens. Currently unused."""
         enc = _get_enc(model)
         tokens = enc.encode(content)
         if len(tokens) <= max_tokens:
@@ -1791,6 +1904,12 @@ class Tools:
     async def _cache_page(
         self, url: str, markdown: Any, __event_emitter__: Callable[[dict], Any] = None
     ):
+        """Store a crawled page in the page cache as chunks, all marked relevant.
+
+        When CACHE_FILTER_ENABLED, also starts the cache filter for the page and
+        returns its task (or None); the caller awaits it. Unchanged pages
+        (same content hash) are not stored again.
+        """
         if not isinstance(markdown, str):
             if isinstance(markdown, dict):
                 for key in ("markdown", "raw_markdown", "fit_markdown", "text"):
@@ -1906,6 +2025,13 @@ class Tools:
         chunks: List[str],
         __event_emitter__: Callable[[dict], Any] = None,
     ):
+        """Cache filter: ask the LLM which cached chunks of `url` are relevant and
+        store the verdict in the chunk metadata.
+
+        When no chunk is relevant, the URL is excluded: later searches skip it
+        (_prepare_search_urls, _handle_cache_and_split). On an LLM error the chunks
+        keep their default "relevant" mark.
+        """
         try:
             # Throttle cache filter LLM calls to avoid overwhelming the model
             async with self._cache_filter_llm_sem:
@@ -2146,6 +2272,12 @@ class Tools:
         query: str,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> Tuple[List[dict], List[str], int, int]:
+        """Split URLs into cache hits and URLs still to crawl.
+
+        A hit contributes up to 3 chunks, the ones closest to the query. URLs on an
+        excluded domain, or excluded earlier by the cache filter, are dropped here.
+        Returns (cached items, uncached URLs, hit URL count, hit chunk count).
+        """
         cached_results = []
         uncached_urls = []
         cache_hit_urls = 0
@@ -2280,6 +2412,13 @@ class Tools:
     # region ── Crawl Helpers ──────────────────────────────────────────────────
 
     def _compute_token_budget(self, page_index: int, max_tokens: int) -> Optional[int]:
+        """Token budget for the page at `page_index` (1-based rank).
+
+        max_tokens / rank ** CRAWL4AI_TOKEN_DECAY_ALPHA: the top page may use the
+        whole budget and later pages less, so secondary results can still add
+        nuance. Returns None (page not crawled) when the budget is below
+        CRAWL4AI_MIN_PAGE_TOKEN_BUDGET or max_tokens is 0.
+        """
         if max_tokens <= 0:
             return None
         budget = int(
@@ -2322,6 +2461,13 @@ class Tools:
         query: str,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> List[str]:
+        """Rank search results by how well their title, snippet and URL match the query.
+
+        Lexical mode (USE_EMBEDDINGS off) scores with BM25 over title, snippet and
+        URL path; semantic mode uses embedding similarity. Returns the top URLs in
+        score order, ties keeping the search engine's order. This reordering is
+        what makes a page "rank N" for the token budget.
+        """
         use_embeddings = self.valves.USE_EMBEDDINGS
         if not search_results:
             return []
@@ -2484,6 +2630,13 @@ class Tools:
         check_keywords: bool = True,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> List[str]:
+        """Drop URLs that cannot or should not be crawled; keep the input order.
+
+        Stage 0: excluded domains. Stage 1: static checks (_is_valid_crawl_url:
+        scheme, file types, URL patterns). Stage 2, with check_accessibility: an
+        HTTP request must return HTML. Stage 3, with check_keywords and
+        STATIC_URL_VALIDATION: the page must contain the query keywords.
+        """
         original_count = len(urls)
 
         excluded_domain_urls = [url for url in urls if self._is_domain_excluded(url)]
@@ -2666,6 +2819,14 @@ class Tools:
 
     # region ── LLM Helper ─────────────────────────────────────────────────────
 
+    def _llm_api_token(self) -> str:
+        """Bearer token for the inference server: the valve, else the
+        LLM_API_TOKEN environment variable of the Open WebUI container (the
+        same fallback as CRAWL4AI_API_TOKEN). Empty when neither is set."""
+        return (
+            self.valves.LLM_API_TOKEN or os.environ.get("LLM_API_TOKEN", "")
+        ).strip()
+
     async def _call_llm(
         self,
         prompt: str,
@@ -2676,15 +2837,15 @@ class Tools:
         timeout: int = 120,
         response_format: Optional[dict] = None,
         label: str = "",
-        enable_thinking: Optional[bool] = None,
+        enable_thinking: bool = False,
     ) -> str:
         """Call the configured LLM and return its text reply.
 
         `response_format` (OpenAI style, e.g. from `_json_array_format`) lets
         llama.cpp constrain the output with a grammar; `label` tags the call
-        in shared_resources logs; `enable_thinking=False` disables reasoning
-        for structured replies, as the context manager does (None keeps the
-        shared client's default).
+        in shared_resources logs. Reasoning is off unless `enable_thinking`
+        asks for it, and the request says so either way: the server's own
+        default (thinking on in Strata) never decides.
         """
         model_str = provider or self.valves.LLM_PROVIDER
 
@@ -2720,18 +2881,14 @@ class Tools:
                     system=system,
                     base_url=self.valves.LLM_BASE_URL,
                     model=model_str,
-                    api_token=self.valves.LLM_API_TOKEN,
+                    api_token=self._llm_api_token(),
                     temperature=temperature,
                     max_tokens=max_tokens,
                     timeout=timeout,
                     endpoint_type=ep_type,
                     response_format=response_format,
                     label=label,
-                    **(
-                        {}
-                        if enable_thinking is None
-                        else {"enable_thinking": enable_thinking}
-                    ),
+                    enable_thinking=enable_thinking,
                 )
             except Exception as e:
                 logger.warning(f"shared call_llm failed: {e}, using fallback")
@@ -2739,9 +2896,7 @@ class Tools:
         # Fallback HTTP (sin bloqueos)
         import aiohttp
 
-        api_token = (
-            self.valves.LLM_API_TOKEN.strip() if self.valves.LLM_API_TOKEN else None
-        )
+        api_token = self._llm_api_token() or None
         headers = {"Content-Type": "application/json"}
         if api_token:
             headers["Authorization"] = f"Bearer {api_token}"
@@ -2774,6 +2929,7 @@ class Tools:
                     ],
                     "temperature": temperature,
                     "max_tokens": max_tokens,
+                    "chat_template_kwargs": {"enable_thinking": enable_thinking},
                 }
             if response_format is not None:
                 payload["response_format"] = response_format
@@ -2832,6 +2988,13 @@ class Tools:
         query: str,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> List[str]:
+        """Ask the LLM for other meanings of the query's terms that would pull in
+        off-topic results (e.g. a library sharing a name with a film).
+
+        Returns those terms, or [] when there are none; cached per query for
+        _HOMONYM_CACHE_TTL. Only the LLM URL filter uses the result, to drop URLs
+        whose slug names a homonym.
+        """
         cache_key = _hashlib.sha256(query.lower().encode()).hexdigest()[:16]
         # Per-key lock: prevents two coroutines from calling LLM with the same query
         if cache_key not in _HOMONYM_CACHE_LOCKS:
@@ -2981,6 +3144,9 @@ Output ONLY a JSON array of strings. Example for query "fresa": ["fresadora", "f
         query: str,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> List[str]:
+        """Return the search queries for `query`: the query alone, or LLM variants of
+        it when USE_QUERY_EXPANSION is on (cached per query).
+        """
         if not self.valves.USE_QUERY_EXPANSION:
             return [query]
 
@@ -3189,6 +3355,13 @@ Now output your JSON array:
         __event_emitter__: Callable[[dict], Any] = None,
         __user__: Optional[dict] = None,
     ) -> List[dict]:
+        """Run every query through the enabled backends and merge the results.
+
+        Results per query are cached (_SEARCH_RESULT_CACHE, empty lists excepted so a
+        blocked engine is not remembered); URLs repeated across backends or queries
+        are kept once, in first-seen order. Each result: {"url", "title", "snippet",
+        "engines", ...}.
+        """
         if __event_emitter__ and self.valves.MORE_STATUS:
             engine_names = []
             if self.valves.USE_NATIVE_SEARCH:
@@ -3275,8 +3448,12 @@ Now output your JSON array:
             by_engine = Counter(
                 engine for r in rich_list for engine in (r.get("engines") or ["native"])
             )
-            sources = ", ".join(f"{name} {count}" for name, count in by_engine.most_common())
-            logger.info(f'Search "{q}": {len(rich_list)} URLs ({sources or "no engine"})')
+            sources = ", ".join(
+                f"{name} {count}" for name, count in by_engine.most_common()
+            )
+            logger.info(
+                f'Search "{q}": {len(rich_list)} URLs ({sources or "no engine"})'
+            )
             if __event_emitter__ and self.valves.MORE_STATUS:
                 await __event_emitter__(
                     {
@@ -3321,6 +3498,14 @@ Now output your JSON array:
         min_urls: int = 0,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> List[str]:
+        """Ask the LLM which URLs to keep, judging each by its URL and page title.
+
+        URLs whose slug names a detected homonym are dropped first, without a call.
+        The rest go in batches of 10 (one LLM call each); an unparsable or failed
+        reply keeps the whole batch (fail-open). Rejected URLs are recorded in
+        _url_filter_rejected for the no-results message. With
+        CRAWL4AI_MAX_URLS_FORCE, rejected URLs are added back up to `min_urls`.
+        """
         import json
 
         if not self.valves.USE_LLM_URL_FILTER or not urls:
@@ -3433,7 +3618,10 @@ Now evaluate these URLs:
                             "type": "object",
                             "properties": {
                                 "index": {"type": "integer"},
-                                "decision": {"type": "string", "enum": ["KEEP", "REJECT"]},
+                                "decision": {
+                                    "type": "string",
+                                    "enum": ["KEEP", "REJECT"],
+                                },
                             },
                             "required": ["index", "decision"],
                             "additionalProperties": False,
@@ -3614,14 +3802,43 @@ Now evaluate these URLs:
     _SPANISH_HINT_RE = re.compile(r"[áéíóúñü¿¡]", re.IGNORECASE)
     _SPANISH_WORDS = frozenset(
         {
-            "de", "la", "el", "los", "las", "del", "que", "para", "con", "por",
-            "una", "como", "qué", "cómo", "cuál", "es", "en", "y", "sobre",
+            "de",
+            "la",
+            "el",
+            "los",
+            "las",
+            "del",
+            "que",
+            "para",
+            "con",
+            "por",
+            "una",
+            "como",
+            "qué",
+            "cómo",
+            "cuál",
+            "es",
+            "en",
+            "y",
+            "sobre",
         }
     )
     _ENGLISH_WORDS = frozenset(
         {
-            "the", "of", "and", "to", "in", "for", "with", "how", "what",
-            "is", "on", "vs", "best", "guide",
+            "the",
+            "of",
+            "and",
+            "to",
+            "in",
+            "for",
+            "with",
+            "how",
+            "what",
+            "is",
+            "on",
+            "vs",
+            "best",
+            "guide",
         }
     )
 
@@ -3690,7 +3907,9 @@ Now evaluate these URLs:
                     and _ENGINE_CATEGORY in (engine.get("categories") or [])
                 ]
             except Exception as e:
-                logger.warning(f"Could not read the SearXNG engine list from /config: {e}")
+                logger.warning(
+                    f"Could not read the SearXNG engine list from /config: {e}"
+                )
                 _ENGINE_HEALTH.postpone_inventory()
                 return
             _ENGINE_HEALTH.set_inventory(names)
@@ -3780,7 +3999,9 @@ Now evaluate these URLs:
                         "url": url,
                         "title": r.get("title", ""),
                         "snippet": r.get("content", "") or r.get("snippet", ""),
-                        "engines": list(r.get("engines") or [r.get("engine") or "searxng"]),
+                        "engines": list(
+                            r.get("engines") or [r.get("engine") or "searxng"]
+                        ),
                     }
                 )
         return results
@@ -3790,6 +4011,7 @@ Now evaluate these URLs:
     # region ── Raw File Fetch ─────────────────────────────────────────────────
 
     def _is_raw_file_url(self, url: str) -> bool:
+        """Whether `url` points at a raw source file to fetch as text instead of crawling."""
         if not url or not self.valves.RAW_FILE_FETCH_ENABLED:
             return False
 
@@ -3841,6 +4063,7 @@ Now evaluate these URLs:
 
     @staticmethod
     def _convert_blob_to_raw_url(url: str) -> Optional[str]:
+        """Map a GitHub/GitLab "blob" page URL to its raw-file URL; None otherwise."""
         gh_pattern = re.compile(
             r"^https?://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$", re.IGNORECASE
         )
@@ -3865,6 +4088,11 @@ Now evaluate these URLs:
         query: str = "",
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> List[dict]:
+        """Fetch raw source files (code, JSON, YAML, Markdown) over HTTP as text items.
+
+        Items are {"topic": "Raw: <file>", "summary": "[KEEP] + fenced code",
+        "source"}; they skip crawling and the relevance judge.
+        """
         if not urls:
             return []
 
@@ -3986,6 +4214,13 @@ Now evaluate these URLs:
         total_remaining: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Crawl `urls` (in rank order), serving cached pages from the page cache.
+
+        Returns {"content", "images", "videos", "links" or "links_with_depth",
+        "pages_crawled", "tokens_used"}. Research strategies call this repeatedly;
+        self.pages_crawled carries the rank across those calls, so later pages get
+        smaller budgets.
+        """
         crawl_results = []
         image_list = []
         video_list = []
@@ -4001,6 +4236,7 @@ Now evaluate these URLs:
             or 200
         )
 
+        # ── Step 1: serve cache hits ──
         cached_results, uncached_urls, cache_hit_urls, cache_hit_chunks = (
             await self._handle_cache_and_split(urls, query, __event_emitter__)
         )
@@ -4020,6 +4256,7 @@ Now evaluate these URLs:
                 self.content_counter += len(cached_results)
                 crawl_results.extend(cached_results)
 
+        # ── Step 2: budget per page by rank, then crawl in parallel batches ──
         if uncached_urls:
             max_parallel = self.valves.CRAWL4AI_PARALLEL_BATCHES
             sem = asyncio.Semaphore(max_parallel)
@@ -4075,7 +4312,11 @@ Now evaluate these URLs:
                             urls_str += f" and {len(batch)-3} more"
                         if __event_emitter__ and self.valves.MORE_STATUS:
                             smallest = page_budgets[batch[-1]]
-                            span = f"{budget}" if smallest == budget else f"{budget} to {smallest}"
+                            span = (
+                                f"{budget}"
+                                if smallest == budget
+                                else f"{budget} to {smallest}"
+                            )
                             await __event_emitter__(
                                 {
                                     "type": "status",
@@ -4106,6 +4347,7 @@ Now evaluate these URLs:
 
                 batch_tasks.append(process_batch())
 
+            # ── Step 3: cache, trim and collect the crawled pages ──
             results = await asyncio.gather(*batch_tasks, return_exceptions=True)
             total_tokens = await self._process_batch_results(
                 results,
@@ -4120,6 +4362,7 @@ Now evaluate these URLs:
                 __event_emitter__,
             )
 
+            # ── Step 4: links for research strategies ──
             for batch_idx, crawled_batch in enumerate(results):
                 if isinstance(crawled_batch, dict):
                     links = crawled_batch.get("links", [])
@@ -4161,9 +4404,18 @@ Now evaluate these URLs:
         __event_emitter__: Callable[[dict], Any],
         __user__: Optional[dict],
     ) -> Tuple[List[str], List[str]]:
+        """Turn the query (plus optional `urls`) into the ordered list of URLs to crawl.
+
+        Returns (urls, user_provided_urls). Order matters: it is the crawl rank, and
+        the rank sets each page's token budget. User URLs come first and skip the
+        search checks; the round loop in _search_and_crawl puts them first again
+        after the LLM filter, so only the cache exclusion can drop them. Homonym
+        detection runs in parallel with the search and feeds the LLM URL filter.
+        """
         gathered_urls = []
         user_provided_urls = []
 
+        # ── Step 1: URLs given by the model go first ──
         if urls:
             for url in urls:
                 if not url.startswith("http"):
@@ -4172,6 +4424,7 @@ Now evaluate these URLs:
                     gathered_urls.append(url)
                     user_provided_urls.append(url)
 
+        # ── Step 2: search; homonym detection runs meanwhile ──
         expand_task = asyncio.create_task(
             self._expand_query_with_llm(query, __event_emitter__)
         )
@@ -4186,6 +4439,7 @@ Now evaluate these URLs:
             search_queries, __event_emitter__, __user__
         )
 
+        # ── Step 3: domain, static and HTTP checks ──
         if search_results:
             all_urls = [r["url"] for r in search_results]
             valid_urls = await self._validate_url_pipeline(
@@ -4214,6 +4468,7 @@ Now evaluate these URLs:
         if homonym_task:
             self._detected_homonyms = await homonym_task
 
+        # ── Step 4: one Wikipedia language per article ──
         if any("wikipedia.org" in r.get("url", "") for r in search_results):
             search_results, removed = await self._deduplicate_wikipedia_search_results(
                 search_results, __user__=__user__, __event_emitter__=__event_emitter__
@@ -4229,6 +4484,7 @@ Now evaluate these URLs:
                     }
                 )
 
+        # ── Step 5: rank by match with the query (sets the crawl order) ──
         if self.valves.USE_SEMANTIC_FILTER and search_results:
             filtered_urls = await self._semantic_filter_urls(
                 search_results, query, __event_emitter__
@@ -4244,6 +4500,7 @@ Now evaluate these URLs:
             if url not in gathered_urls:
                 gathered_urls.append(url)
 
+        # ── Step 6: drop URLs the cache filter rejected before ──
         # URLs the cache filter rejected earlier are dropped before crawling
         # (_handle_cache_and_split); drop them here so the LLM URL filter does
         # not spend a judgement on them and its count matches what is crawled.
@@ -4266,6 +4523,7 @@ Now evaluate these URLs:
                 kept_urls.append(url)
             gathered_urls = kept_urls
 
+        # ── Step 7: LLM URL filter ──
         if self.valves.USE_LLM_URL_FILTER and gathered_urls:
             max_urls_limit = (
                 self.user_valves.CRAWL4AI_MAX_URLS or self.valves.CRAWL4AI_MAX_URLS
@@ -4286,6 +4544,10 @@ Now evaluate these URLs:
         max_images: int,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> Tuple[List[dict], List[str], List[str], int]:
+        """Normal mode: crawl the given URLs once, no link following.
+
+        Returns (content items, images, videos, tokens used); on error, empty results.
+        """
         if __event_emitter__ and self.valves.MORE_STATUS:
             await __event_emitter__(
                 {
@@ -4317,7 +4579,7 @@ Now evaluate these URLs:
     async def _process_batch_results(
         self,
         results: List[Any],
-        batches: List[Tuple[List[str], int, Optional[int]]],
+        batches: List[Tuple[List[str], int, Optional[int], Dict[str, int]]],
         query: str,
         seen_images: set,
         seen_videos: set,
@@ -4327,11 +4589,19 @@ Now evaluate these URLs:
         thumbnail_size: int,
         __event_emitter__: Callable[[dict], Any],
     ) -> int:
+        """Turn Crawl4AI batch results into content items; return the tokens kept.
+
+        Per batch: cache each page (starting its cache filter task), collect valid
+        images and videos. Then trim every page to its own budget
+        (_process_single_page) and add it to `crawl_results`. The cache filter tasks
+        are awaited before returning; they only decide what stays cached.
+        """
         total_tokens = 0
         pages_attempted = sum(
             len(entry[0]) for entry in batches if entry[2] is not None
         )
 
+        # ── Step 1: cache pages (starts cache filters), collect media ──
         filter_tasks = []
         for batch_idx, crawled_batch in enumerate(results):
             if isinstance(crawled_batch, Exception):
@@ -4378,6 +4648,7 @@ Now evaluate these URLs:
 
         self.pages_crawled += pages_attempted
 
+        # ── Step 2: trim each page to its budget and add it to the results ──
         page_tasks = []
         for batch_idx, crawled_batch in enumerate(results):
             if isinstance(crawled_batch, Exception) or not isinstance(
@@ -4409,6 +4680,7 @@ Now evaluate these URLs:
                         self.content_counter += 1
                 per_batch_tokens[batch_idx] += token_count
 
+        # ── Step 3: wait for the cache filters, report per batch ──
         if filter_tasks:
             await asyncio.gather(*filter_tasks, return_exceptions=True)
 
@@ -4432,7 +4704,13 @@ Now evaluate these URLs:
         batches: List[tuple],
         source_url: str = "",
         return_batch_idx: bool = False,
-    ) -> Tuple[list, int]:
+    ) -> Union[Tuple[list, int], Tuple[list, int, int]]:
+        """Normalise one crawled page, trim it to its token budget and tag its source.
+
+        The budget is the page's own (batches[i][3], keyed by URL without trailing
+        slash); a URL changed by a redirect falls back to the batch budget.
+        Returns (items, tokens), plus batch_idx when return_batch_idx is set.
+        """
         content_list = page_data.get("content", [])
         if not content_list:
             return ([], 0, batch_idx) if return_batch_idx else ([], 0)
@@ -4453,9 +4731,7 @@ Now evaluate these URLs:
         if effective:
             if tokens > effective:
                 norm = self._fit_items_to_budget(norm, effective)
-                tokens = await self._count_tokens(
-                    orjson.dumps(norm).decode("utf-8")
-                )
+                tokens = await self._count_tokens(orjson.dumps(norm).decode("utf-8"))
 
         if source_url:
             for item in norm:
@@ -4474,6 +4750,10 @@ Now evaluate these URLs:
         max_urls: int,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> Tuple[List[dict], List[str], List[str], int]:
+        """Research mode: run the chosen link-following strategy (_research_crawl).
+
+        Returns (content items, images, videos, tokens used).
+        """
         crawl_results = []
         image_list = []
         video_list = []
@@ -4508,6 +4788,7 @@ Now evaluate these URLs:
         max_images: int,
         __event_emitter__: Callable[[dict], Any],
     ) -> None:
+        """Show the collected images and videos in the chat, if media display is on."""
         if not __event_emitter__:
             return
         if not (
@@ -4556,6 +4837,7 @@ Now evaluate these URLs:
         __event_emitter__: Callable[[dict], Any],
         total_tokens: int = 0,
     ) -> None:
+        """Emit the closing status lines: pages crawled, tokens extracted, elapsed time."""
         if __event_emitter__:
             await __event_emitter__(
                 {
@@ -4602,6 +4884,9 @@ Now evaluate these URLs:
             )
 
     async def _deduplicate_content(self, items: List[dict]) -> List[dict]:
+        """Drop near-duplicate items: word-shingle overlap (_deduplicate_lexical), or
+        cosine similarity > 0.95 of the first 2000 characters with USE_EMBEDDINGS.
+        """
         if len(items) <= 1:
             return items
         if not self.valves.USE_EMBEDDINGS:
@@ -4654,8 +4939,7 @@ Now evaluate these URLs:
             text = item.get("summary", "")
             shingles = _word_shingles(text[:20000]) if isinstance(text, str) else set()
             is_dup = bool(shingles) and any(
-                other
-                and len(shingles & other) / len(shingles | other) >= threshold
+                other and len(shingles & other) / len(shingles | other) >= threshold
                 for other in kept_shingles
             )
             if not is_dup:
@@ -4734,7 +5018,9 @@ Now evaluate these URLs:
         # ── Step 4: record the outcome ──
         if turn is not None:
             useful = isinstance(result, list) and bool(result)
-            if turn.record(request, has_query, useful, max_fruitless) and isinstance(result, str):
+            if turn.record(request, has_query, useful, max_fruitless) and isinstance(
+                result, str
+            ):
                 result += (
                     f"\nWeb search is now closed for this turn ({max_fruitless} searches "
                     "found nothing useful): further searches will not run."
@@ -4764,7 +5050,13 @@ Now evaluate these URLs:
                 {
                     "type": "citation",
                     "data": {
-                        "document": [item.get("summary", "") if raw_file else f"Content from {url}"],
+                        "document": [
+                            (
+                                item.get("summary", "")
+                                if raw_file
+                                else f"Content from {url}"
+                            )
+                        ],
                         "metadata": [{"source": url}],
                         "source": {"name": name},
                     },
@@ -4782,7 +5074,13 @@ Now evaluate these URLs:
         __event_emitter__: Callable[[dict], Any] = None,
         __user__: Optional[dict] = None,
     ) -> Union[list, str]:
-        """Body of search_and_crawl: one search (and/or fetch of `urls`) and crawl."""
+        """Body of search_and_crawl: one search (and/or fetch of `urls`) and crawl.
+
+        Returns the content items ({"topic", "summary", "source"}) for the model, or
+        a string explaining why nothing usable was found: a bare [] makes the model
+        retry with new wording. The steps follow the stages in the class docstring.
+        """
+        # ── Step 1: defaults, opening status, embedder preload ──
         start_time = time.time()
         logger.info(f"Starting search and crawl for '{query}'")
 
@@ -4824,6 +5122,7 @@ Now evaluate these URLs:
 
             asyncio.create_task(preload_embedder())
 
+        # ── Step 2: every search engine blocked → answer at once ──
         # Every SearXNG engine blocked: answer at once instead of spending LLM
         # calls and SearXNG queries; URLs given by the model are still fetched.
         if query and query.strip() and self._searxng_is_only_backend():
@@ -4846,6 +5145,7 @@ Now evaluate these URLs:
                     return unavailable
                 query = ""
 
+        # ── Step 3: no query → fetch the given URLs only and return ──
         if not query or not query.strip():
             if __event_emitter__:
                 await __event_emitter__(
@@ -4941,6 +5241,7 @@ Now evaluate these URLs:
             )
             return final_content
 
+        # ── Step 4: search mode: reset the per-call state ──
         if __event_emitter__:
             await __event_emitter__(
                 {
@@ -4966,10 +5267,12 @@ Now evaluate these URLs:
         self._previous_queries.append(query)
         self._url_filter_rejected.clear()
 
+        # ── Step 5: query → ordered URL list (search, checks, ranking, LLM filter) ──
         gathered_urls, user_provided_urls = await self._prepare_search_urls(
             query, urls, __event_emitter__, __user__
         )
 
+        # ── Step 6: raw source files are fetched as text, not crawled ──
         raw_urls = []
         normal_urls = []
         for url in gathered_urls:
@@ -4999,6 +5302,7 @@ Now evaluate these URLs:
 
         gathered_urls = normal_urls
 
+        # ── Step 7: nothing to crawl → explain why ──
         if not gathered_urls and not raw_content:
             if __event_emitter__:
                 await __event_emitter__(
@@ -5018,6 +5322,7 @@ Now evaluate these URLs:
                 return _ENGINE_HEALTH.unavailable_message()
             return self._no_useful_results_message(query, [])
 
+        # ── Step 8: round loop: crawl, judge relevance, optionally refine ──
         all_crawl_results = []
         all_image_list = []
         all_video_list = []
@@ -5044,6 +5349,7 @@ Now evaluate these URLs:
                 ]
                 gathered_for_round = user_provided_for_round + search_only_urls
 
+            # 8a: cap the URL count (user URLs first)
             max_urls = (
                 self.user_valves.CRAWL4AI_MAX_URLS or self.valves.CRAWL4AI_MAX_URLS
             )
@@ -5065,6 +5371,7 @@ Now evaluate these URLs:
                     await asyncio.sleep(0.3)
                 gathered_for_round = gathered_for_round[:max_urls]
 
+            # 8b: normal or research crawl, and which research strategy
             mode_policy = self.valves.RESEARCH_MODE_POLICY
             strategy_policy = self.valves.RESEARCH_STRATEGY_POLICY
 
@@ -5105,16 +5412,24 @@ Now evaluate these URLs:
             self.total_urls = len(gathered_for_round)
             mode_line = (
                 f"🧭 Round {round_num}/{max_rounds}: "
-                + (f"research mode, '{effective_crawl_mode}' strategy" if use_research else "normal crawl")
+                + (
+                    f"research mode, '{effective_crawl_mode}' strategy"
+                    if use_research
+                    else "normal crawl"
+                )
                 + f" (policy={mode_policy}, research_mode={research_mode}, "
                 f"research_crawl_mode={research_crawl_mode or 'auto'}, query: '{current_query}')"
             )
             logger.info(mode_line)
             if __event_emitter__ and self.valves.MORE_STATUS:
                 await __event_emitter__(
-                    {"type": "status", "data": {"description": mode_line, "done": False}}
+                    {
+                        "type": "status",
+                        "data": {"description": mode_line, "done": False},
+                    }
                 )
 
+            # 8c: crawl
             if use_research:
                 round_crawl_results, round_images, round_videos, round_tokens = (
                     await self._run_research_crawl(
@@ -5143,6 +5458,7 @@ Now evaluate these URLs:
             for url in gathered_for_round:
                 self._visited_urls.add(url)
 
+            # 8d: relevance judge; stop, or search again with a new query
             if self.valves.RELEVANCE_FILTER_ENABLED:
                 evaluated_items = list(all_crawl_results)
                 enough, filtered_content = await self._evaluate_content_relevance(
@@ -5153,7 +5469,11 @@ Now evaluate these URLs:
                     break
                 else:
                     if round_num >= max_rounds:
-                        if max_rounds > 1 and __event_emitter__ and self.valves.MORE_STATUS:
+                        if (
+                            max_rounds > 1
+                            and __event_emitter__
+                            and self.valves.MORE_STATUS
+                        ):
                             await __event_emitter__(
                                 {
                                     "type": "status",
@@ -5203,7 +5523,8 @@ Now evaluate these URLs:
                         logger.info("No new URLs found after refinement; stopping.")
                         all_crawl_results = filtered_content
                         search_blocked = (
-                            self._searxng_is_only_backend() and _ENGINE_HEALTH.all_blocked()
+                            self._searxng_is_only_backend()
+                            and _ENGINE_HEALTH.all_blocked()
                         )
                         break
                     round_num += 1
@@ -5211,6 +5532,7 @@ Now evaluate these URLs:
                 all_crawl_results = round_crawl_results
                 break
 
+        # ── Step 9: merge, normalise, deduplicate, show media, return ──
         crawl_results = raw_content + all_crawl_results
         crawl_results = self._normalize_content(crawl_results)
         crawl_results = await self._deduplicate_content(crawl_results)
@@ -5231,7 +5553,9 @@ Now evaluate these URLs:
             # A bare [] gives the model nothing to act on, so it keeps retrying
             # the search with new wording; tell it what happened instead.
             unavailable = _ENGINE_HEALTH.unavailable_message() if search_blocked else ""
-            return unavailable or self._no_useful_results_message(query, evaluated_items)
+            return unavailable or self._no_useful_results_message(
+                query, evaluated_items
+            )
         return crawl_results
 
     # endregion
@@ -5270,7 +5594,9 @@ Now evaluate these URLs:
         ]
         samples = self._sample_pages(rejected, 5)
         if samples:
-            lines.append("Every page found was judged unrelated to the query, for example:")
+            lines.append(
+                "Every page found was judged unrelated to the query, for example:"
+            )
             lines.extend(samples)
         elif rejected:
             lines.append("Every page found was judged unrelated to the query.")
@@ -5284,7 +5610,9 @@ Now evaluate these URLs:
                 lines.append(f'- {url}: "{title}"' if title else f"- {url}")
         else:
             lines.append("The search returned no page that could be fetched and read.")
-        engine_note = _ENGINE_HEALTH.status_note() if self.valves.SEARCH_WITH_SEARXNG else ""
+        engine_note = (
+            _ENGINE_HEALTH.status_note() if self.valves.SEARCH_WITH_SEARXNG else ""
+        )
         if engine_note:
             lines.append(f"{engine_note} Results come only from the other engines.")
         lines.append(
@@ -5302,6 +5630,13 @@ Now evaluate these URLs:
         query: str,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> Tuple[bool, List[dict]]:
+        """Relevance judge: the LLM labels each item RELEVANT or NOISE for the query.
+
+        Items go in batches of 10 (one call each), each judged on a fragment: its title plus the passage that best
+        matches the query (_relevance_fragment). Returns (enough, kept items);
+        `enough` is kept/total >= RELEVANCE_THRESHOLD and only matters for extra
+        refinement rounds. On an LLM error all items are kept.
+        """
         if not content_items:
             return True, content_items
 
@@ -5406,7 +5741,9 @@ Now evaluate these URLs:
         the intended meaning instead of rewording blindly.
         """
         previous_queries_str = "\n".join(f"- {q}" for q in self._previous_queries)
-        returned = "\n".join(self._sample_pages(current_content, 8)) or "- (no readable page)"
+        returned = (
+            "\n".join(self._sample_pages(current_content, 8)) or "- (no readable page)"
+        )
         prompt = f"""The user is searching the web for: "{original_query}"
 Queries already tried (do not repeat them or reword them slightly):
 {previous_queries_str}
@@ -5488,6 +5825,13 @@ Output ONLY the query string, nothing else."""
         token_budget: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Crawl a batch of URLs through the Crawl4AI /crawl endpoint.
+
+        Page content is Crawl4AI's filtered markdown (fit_markdown); Crawl4AI >= 0.9
+        rejects nested LLM extraction configs over the network. Returns {"content",
+        "raw_results", "images", "videos", "links"}; "raw_results" holds the URL and
+        markdown of each page, used for caching and for each page's source URL.
+        """
         if isinstance(urls, str):
             urls = [urls]
 
@@ -5553,8 +5897,7 @@ Output ONLY the query string, nothing else."""
 
         headers = {"Content-Type": "application/json"}
         crawl4ai_token = (
-            self.valves.CRAWL4AI_API_TOKEN
-            or os.environ.get("CRAWL4AI_API_TOKEN", "")
+            self.valves.CRAWL4AI_API_TOKEN or os.environ.get("CRAWL4AI_API_TOKEN", "")
         ).strip()
         if crawl4ai_token:
             headers["Authorization"] = f"Bearer {crawl4ai_token}"
@@ -5796,6 +6139,11 @@ Output ONLY the query string, nothing else."""
     # region ── Research Crawl Router ──────────────────────────────────────────
 
     def _auto_select_research_mode(self, urls: List[str], query: str) -> str:
+        """Pick a research strategy from the shape of the result URLs.
+
+        Mostly one documentation or wiki domain -> bfs_deep; mostly descriptive
+        slugs -> pseudo_adaptive; otherwise research_filter.
+        """
         if not urls:
             return "pseudo_adaptive"
 
@@ -5851,6 +6199,11 @@ Output ONLY the query string, nothing else."""
         max_urls: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Dispatch to a research strategy; unknown modes fall back to pseudo_adaptive.
+
+        Every strategy crawls through _crawl_urls_with_cache, page by page or in
+        small batches, and stops once the tokens collected reach `max_tokens`.
+        """
         if max_urls is None:
             max_urls = (
                 self.user_valves.CRAWL4AI_MAX_URLS or self.valves.CRAWL4AI_MAX_URLS
@@ -5892,6 +6245,14 @@ Output ONLY the query string, nothing else."""
         max_urls: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Research strategy: best-first link following.
+
+        A queue of (url, depth, score) seeded with the start URLs; each step crawls
+        up to RESEARCH_BATCH_SIZE pages, then queues their links (up to
+        RESEARCH_MAX_DEPTH) scored by query words in the URL. A page is skipped when
+        its rank budget falls below the minimum; the crawl stops once the tokens
+        collected reach `max_tokens`.
+        """
         from collections import deque
 
         if max_urls is None:
@@ -6031,6 +6392,11 @@ Output ONLY the query string, nothing else."""
         max_urls: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Research strategy: one page at a time, following the 3 best links.
+
+        Despite the name it makes no LLM call: links are scored by query words in
+        the URL. Same budget rules as _pseudo_adaptive_crawl.
+        """
         if max_urls is None:
             max_urls = (
                 self.user_valves.CRAWL4AI_MAX_URLS or self.valves.CRAWL4AI_MAX_URLS
@@ -6166,6 +6532,11 @@ Output ONLY the query string, nothing else."""
         max_urls: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Research strategy: breadth-first, level by level, up to RESEARCH_MAX_DEPTH.
+
+        Suited to documentation sites and wikis. Same budget rules as
+        _pseudo_adaptive_crawl.
+        """
         from collections import deque
 
         if max_urls is None:
@@ -6302,6 +6673,9 @@ Output ONLY the query string, nothing else."""
         max_urls: Optional[int] = None,
         __event_emitter__: Callable[[dict], Any] = None,
     ) -> dict:
+        """Research strategy: each start URL, then up to 3 of its first 15 links that
+        match the query words. Same budget rules as _pseudo_adaptive_crawl.
+        """
         if max_urls is None:
             max_urls = (
                 self.user_valves.CRAWL4AI_MAX_URLS or self.valves.CRAWL4AI_MAX_URLS
