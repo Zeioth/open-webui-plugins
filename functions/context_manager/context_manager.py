@@ -21439,22 +21439,27 @@ class LLMOrchestrator:
         except Exception:
             pass
 
-    def _note_cache_use(self, label: str, own: bool, result: Any) -> None:
-        """Tally llama-server's reuse per turn, split by prefix and own context.
+    def _note_cache_use(
+        self, label: str, own: bool, result: Any, model: str = ""
+    ) -> None:
+        """Tally the server's reuse per turn, split by prefix and own context.
 
-        From the timings of each response (cache_n, prompt_n, prompt_ms).
-        A prefix call that processes more than 50k tokens right after an
-        own-context call means the host-memory prompt cache did not hold
-        the prefix while the reader ran — the one way isolate_reader_calls
-        costs more than it saves — and is said at once, in the run.
-        Never raises.
+        From the timings of each response (the shared client's cache_n,
+        prompt_n, prompt_ms; until round 36 this read names the client never
+        set, and stayed silent). A prefix call that processes more than 50k
+        tokens right after an own-context call means the host-memory prompt
+        cache did not hold the prefix while the reader ran — the one way
+        isolate_reader_calls costs more than it saves — and is said at once,
+        in the run. That reading is llama.cpp's (--cache-ram): on another
+        server (_llm_server) a lost prefix is not the reader's doing, and is
+        neither counted nor said. Never raises.
         """
         try:
-            _pn = getattr(result, "prefill_tokens", None)
+            _pn = getattr(result, "prompt_n", None)
             if _pn is None:
                 return
-            _cn = int(getattr(result, "cache_tokens", 0) or 0)
-            _ms = float(getattr(result, "prefill_ms", 0.0) or 0.0)
+            _cn = int(getattr(result, "cache_n", 0) or 0)
+            _ms = float(getattr(result, "prompt_ms", 0.0) or 0.0)
             _t = getattr(self._f, "_cache_use_this_turn", None)
             if _t is None:
                 _t = {}
@@ -21469,6 +21474,7 @@ class LLMOrchestrator:
                 not own
                 and int(_pn) > 50000
                 and getattr(self._f, "_last_call_was_own_context", False)
+                and _llm_server(model or self._f.valves.llm_model) == "llamacpp"
             ):
                 _r[4] += 1
                 self._f._log_debug(
@@ -21483,8 +21489,8 @@ class LLMOrchestrator:
         try:
             # How deep the evidence judge reads, for [JUDGE-TURN].
             if str(label or "").startswith("agentic_evidence"):
-                _depth = int(getattr(result, "cache_tokens", 0) or 0) + int(
-                    getattr(result, "prefill_tokens", 0) or 0
+                _depth = int(getattr(result, "cache_n", 0) or 0) + int(
+                    getattr(result, "prompt_n", 0) or 0
                 )
                 if _depth:
                     self._f._bump_turn_metric("judge_calls", 1)
@@ -22784,11 +22790,11 @@ class LLMOrchestrator:
                                 f"    HEAD: {_head}\n"
                                 f"    TAIL: {_tail}"
                             )
-                        _pn = getattr(result, "prefill_tokens", None)
+                        _pn = getattr(result, "prompt_n", None)
                         _cache_txt = (
-                            f" · reused {getattr(result, 'cache_tokens', 0) or 0}"
+                            f" · reused {getattr(result, 'cache_n', 0) or 0}"
                             f" new {_pn} prefill "
-                            f"{(getattr(result, 'prefill_ms', 0) or 0) / 1000:.1f}s"
+                            f"{(getattr(result, 'prompt_ms', 0) or 0) / 1000:.1f}s"
                             if _pn is not None
                             else ""
                         )
@@ -22800,7 +22806,7 @@ class LLMOrchestrator:
                             f"{' [TRUNCATED]' if result.truncated else ''}"
                             f"{_cache_txt}"
                         )
-                        self._note_cache_use(label, _own_ctx, result)
+                        self._note_cache_use(label, _own_ctx, result, model)
                         self._f._record_metric(
                             "llm_call",
                             (
