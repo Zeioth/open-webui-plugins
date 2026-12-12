@@ -11,6 +11,7 @@ requirements: aiohttp, loguru, orjson, tiktoken, sentence-transformers, chromadb
 
 import json
 import logging
+import os
 import time
 import hashlib
 import asyncio
@@ -247,6 +248,13 @@ class Filter:
                 self._rewrite_cache._ram.max_size = self.valves.rewrite_cache_max_size
                 self._rewrite_cache._ram.ttl = self.valves.rewrite_cache_ttl
 
+    def _llm_api_token(self) -> str:
+        """The bearer token: the LLM_API_TOKEN valve, else the LLM_API_TOKEN
+        environment variable (set by the start script)."""
+        return (
+            self.valves.LLM_API_TOKEN or os.environ.get("LLM_API_TOKEN", "")
+        ).strip()
+
     async def _call_llm(
         self,
         prompt: str,
@@ -299,11 +307,14 @@ class Filter:
                     system=system,
                     base_url=self.valves.LLM_BASE_URL,
                     model=model_str,
-                    api_token=self.valves.LLM_API_TOKEN,
+                    api_token=self._llm_api_token(),
                     temperature=temperature,
                     max_tokens=max_tokens,
                     timeout=timeout,
                     endpoint_type=ep_type,
+                    # Never think: a classifier or a rewrite in a few tokens,
+                    # whatever the server defaults to (Strata: on).
+                    enable_thinking=False,
                 )
             except Exception as e:
                 logger.warning(f"[Router] shared call_llm failed: {e}, using fallback")
@@ -312,9 +323,7 @@ class Filter:
         import aiohttp
         from shared_resources import get_http_session
 
-        api_token = (
-            self.valves.LLM_API_TOKEN.strip() if self.valves.LLM_API_TOKEN else None
-        )
+        api_token = self._llm_api_token() or None
         headers = {"Content-Type": "application/json"}
         if api_token:
             headers["Authorization"] = f"Bearer {api_token}"
@@ -347,6 +356,7 @@ class Filter:
                     ],
                     "temperature": temperature,
                     "max_tokens": max_tokens,
+                    "chat_template_kwargs": {"enable_thinking": False},
                 }
 
         session = await get_http_session(timeout_seconds=timeout)
