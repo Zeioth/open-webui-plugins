@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import re
 import threading
@@ -491,12 +492,14 @@ class LLMResult:
     answer_from_reasoning: bool = False
     # llama.cpp's prompt-cache counters for the call, from its `timings`:
     # prompt tokens reused from the slot's cache (cache_n) and processed
-    # anew (prompt_n). A call that should have found its prefix cached and
+    # anew (prompt_n), and the milliseconds that processing took
+    # (prompt_ms). A call that should have found its prefix cached and
     # shows a large prompt_n beside a small cache_n paid its prefill again.
     # None when the server does not report them (other backends, older
     # builds).
     cache_n: Optional[int] = None
     prompt_n: Optional[int] = None
+    prompt_ms: Optional[float] = None
 
 
 # 3.2.3 ── Helpers ───────────────────────────────────────────────────────────
@@ -509,8 +512,10 @@ def _read_timings(event: Any, stats: Optional[Dict[str, Any]]) -> None:
 
     llama.cpp closes a response with a `timings` object (the last streamed
     chunk, or the whole non-streamed body) carrying `cache_n` and
-    `prompt_n`. Only non-negative integers are taken; anything else, or a
-    missing field, leaves `stats` as it was. Never raises.
+    `prompt_n`, and `prompt_ms`. Only non-negative integers are taken for
+    the counters, and a non-negative finite number for `prompt_ms` (kept
+    as a float); anything else, or a missing field, leaves `stats` as it
+    was. Never raises.
     """
     if stats is None or not isinstance(event, dict):
         return
@@ -521,6 +526,14 @@ def _read_timings(event: Any, stats: Optional[Dict[str, Any]]) -> None:
         _value = _timings.get(_key)
         if isinstance(_value, int) and not isinstance(_value, bool) and _value >= 0:
             stats[_key] = _value
+    _ms = _timings.get("prompt_ms")
+    if (
+        isinstance(_ms, (int, float))
+        and not isinstance(_ms, bool)
+        and math.isfinite(_ms)
+        and _ms >= 0
+    ):
+        stats["prompt_ms"] = float(_ms)
 
 
 def _describe_output_tail(text: str, lines_back: int = 20) -> str:
@@ -861,8 +874,8 @@ def _parse_response(
     """Extract (content, finish_reason, prompt_tokens, completion_tokens).
 
     `stats`, when given, receives "reasoning_chars" and
-    "answer_from_reasoning", and "cache_n" / "prompt_n" when the server
-    reports them (see LLMResult); the tuple is unchanged.
+    "answer_from_reasoning", and "cache_n" / "prompt_n" / "prompt_ms" when
+    the server reports them (see LLMResult); the tuple is unchanged.
     Raises LLMEmptyResponseError when no usable content is present.
     """
     if backend == "ollama":
@@ -1348,6 +1361,7 @@ async def call_llm(
                 answer_from_reasoning=bool(_rstats.get("answer_from_reasoning")),
                 cache_n=_rstats.get("cache_n"),
                 prompt_n=_rstats.get("prompt_n"),
+                prompt_ms=_rstats.get("prompt_ms"),
             )
             return result if return_meta else result.content
 
