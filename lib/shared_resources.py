@@ -1819,3 +1819,80 @@ def get_model_backend(model_id: str) -> str:
 def get_model_name(model_id: str) -> str:
     """Return the model name without the backend prefix."""
     return model_id.split("/", 1)[1] if "/" in model_id else model_id
+
+
+# get_llm_server: base URL -> what it answered; and base URL -> when it
+# last could not be asked (monotonic seconds).
+_LLM_SERVERS: Dict[str, Tuple[str, Optional[str]]] = {}
+_LLM_SERVER_FAILED_AT: Dict[str, float] = {}
+_LLM_SERVER_RETRY_S = 60.0
+
+
+async def get_llm_server(
+    base_url: str,
+    api_token: str = "",
+    model_id: str = "",
+    timeout_seconds: float = 5.0,
+) -> Tuple[str, Optional[str]]:
+    """Name the inference server behind an OpenAI-compatible endpoint, and
+    the model it answers with: (server, sole_model).
+
+    Asks GET /v1/models once per base URL. `server` is the "owned_by" its
+    models share: "llamacpp" for llama-server (router included), "strata"
+    for Strata; without one common owner, the model prefix's name
+    (get_model_backend). `sole_model` is the id of the only model listed
+    (aliases aside): such a server answers every request with it, whatever
+    model is asked for (Strata, a single-model llama-server). None when it
+    lists several: llama.cpp's router serves the one asked for. A server
+    that cannot be asked (not up yet, refused, timed out) gets (prefix's
+    name, None), and is asked again after _LLM_SERVER_RETRY_S.
+    Informational only: callers name the server in logs with it. It never
+    changes a request, whose dialect the model prefix alone decides (Strata
+    speaks llama.cpp's, so its models keep the "llamacpp/" prefix). Never
+    raises.
+    """
+    fallback = (get_model_backend(model_id or ""), None)
+    key = (base_url or "").rstrip("/")
+    if key.endswith("/v1"):
+        key = key[:-3].rstrip("/")
+    if not key:
+        return fallback
+    known = _LLM_SERVERS.get(key)
+    if known:
+        return known
+    failed_at = _LLM_SERVER_FAILED_AT.get(key)
+    if failed_at is not None and time.monotonic() - failed_at < _LLM_SERVER_RETRY_S:
+        return fallback
+    headers = {}
+    if api_token and api_token.strip():
+        headers["Authorization"] = f"Bearer {api_token.strip()}"
+    try:
+        session = await get_http_session()
+        async with session.get(
+            f"{key}/v1/models",
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        ) as resp:
+            if resp.status != 200:
+                raise ValueError(f"HTTP {resp.status}")
+            body = await resp.json(content_type=None)
+    except Exception as e:
+        _LLM_SERVER_FAILED_AT[key] = time.monotonic()
+        _logger.debug("get_llm_server: %s/v1/models not read (%s)", key, e)
+        return fallback
+    owners, ids = set(), []
+    for m in (body.get("data") if isinstance(body, dict) else None) or []:
+        if not isinstance(m, dict) or m.get("alias_of"):
+            continue
+        if isinstance(m.get("owned_by"), str):
+            owners.add(m["owned_by"].strip().lower())
+        if isinstance(m.get("id"), str) and m["id"]:
+            ids.append(m["id"])
+    owners.discard("")
+    found = (
+        owners.pop() if len(owners) == 1 else fallback[0],
+        ids[0] if len(ids) == 1 else None,
+    )
+    _LLM_SERVERS[key] = found
+    _LLM_SERVER_FAILED_AT.pop(key, None)
+    return found
