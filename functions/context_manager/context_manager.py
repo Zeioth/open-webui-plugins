@@ -304,6 +304,17 @@ def _llm_server_name(model_id: str) -> str:
     return _LLM_SERVER_NAMES.get(_s, _s)
 
 
+def _served_model(model_id: str) -> str:
+    """The model that answers a request for model_id: the server's only
+    model when it serves one (Strata, a single-model llama-server: any name
+    reaches it), else the name without its dialect prefix, which llama.cpp's
+    router serves by name. Never raises."""
+    try:
+        return _LLM_SOLE_MODEL or str(model_id or "").split("/")[-1]
+    except Exception:
+        return str(model_id or "")
+
+
 def _llm_log_id(model_id: str) -> str:
     """A model as the logs name it: the one that answers and the server it
     runs on ("qwen4-35b-a3b-compact via Strata"). The configured id
@@ -21625,7 +21636,7 @@ class LLMOrchestrator:
         # ── Guard: the call must target the model whose slot holds the prefix ──
         _main = getattr(self._f, "_main_model_this_turn", "") or ""
         _aux = effective_model or ""
-        if not _main or not _aux or _main.split("/")[-1] != _aux.split("/")[-1]:
+        if not _main or not _aux or _served_model(_main) != _served_model(_aux):
             # Named apart from the warning below, which fires only
             # when both names exist: an unset name is the case the
             # warning was written for and the one it cannot report.
@@ -21660,9 +21671,6 @@ class LLMOrchestrator:
                     f"cot_model_level2 (and the other *_model valves) at the "
                     f"model actually selected in the UI."
                 )
-            self._note_align(
-                "model mismatch" if (_main and _aux) else "model name missing"
-            )
             return system_prompt
         # ── Guard: the aligned call must still fit the context window ──────
         # Measured over prefix + role + THE PROMPT ITSELF: summarize and
@@ -22132,6 +22140,15 @@ class LLMOrchestrator:
         # session_summary, change_summary) reach here through overrides that
         # in single-model deployments resolve to the very slot holding the
         # prefix.
+        # Who answers: asked once per process. Read by the logs and by the
+        # alignment guard below (a server with one model serves every name).
+        await _learn_llm_server(
+            self._f.valves.LLM_BASE_URL,
+            (
+                self._f.valves.LLM_API_TOKEN or os.environ.get("LLM_API_TOKEN", "")
+            ).strip(),
+            model_override or self._f.valves.llm_model or "",
+        )
         _before_align = system_prompt
         system_prompt = self._align_system_to_prefix(
             system_prompt,
@@ -22513,16 +22530,6 @@ class LLMOrchestrator:
                     if _note:
                         _note(label, getattr(cached, "content", ""), prompt)
                     return cached if return_meta else cached.content
-
-                # Who answers: asked once per process, for the logs only.
-                await _learn_llm_server(
-                    self._f.valves.LLM_BASE_URL,
-                    (
-                        self._f.valves.LLM_API_TOKEN
-                        or os.environ.get("LLM_API_TOKEN", "")
-                    ).strip(),
-                    model,
-                )
 
                 if endpoint_type is not None:
                     ep_type = endpoint_type
