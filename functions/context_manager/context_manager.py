@@ -227,6 +227,7 @@ from shared_resources import (
     call_llm as _shared_call_llm,
     get_conversation_compressor as _shared_get_conversation_compressor,
     get_model_backend,
+    get_model_name,
     LLMResult,
 )
 
@@ -250,6 +251,68 @@ try:
     )
 except Exception:
     _SHARED_LLM_HAS_EFFORT = False
+# The server behind the endpoint, as it names itself (shared_resources.
+# get_llm_server: GET /v1/models, "owned_by"). An older library copy has no
+# such function: the model prefix names it, as before, instead of the
+# plugin failing to load.
+try:
+    from shared_resources import get_llm_server as _shared_get_llm_server
+except ImportError:
+    _shared_get_llm_server = None
+# The answer, once a call has asked (_learn_llm_server): the server's name,
+# and the model it answers every request with when it serves only one.
+# Until then, and with an older library, the model id stands in.
+_LLM_SERVER_SEEN: Optional[str] = None
+_LLM_SOLE_MODEL: Optional[str] = None
+
+
+async def _learn_llm_server(base_url: str, api_token: str, model_id: str) -> None:
+    """Ask the server who it is, for _llm_server. The library asks once per
+    URL and remembers the answer, so a later call costs a dict lookup.
+    Never raises."""
+    global _LLM_SERVER_SEEN, _LLM_SOLE_MODEL
+    if _shared_get_llm_server is None:
+        return
+    try:
+        _server, _sole = await _shared_get_llm_server(
+            base_url, api_token, model_id or ""
+        )
+        _LLM_SERVER_SEEN, _LLM_SOLE_MODEL = _server or None, _sole or None
+    except Exception:
+        pass
+
+
+def _llm_server(model_id: str) -> str:
+    """The inference server behind model_id, for logs and wording only: the
+    one that answered GET /v1/models ("llamacpp", "strata"), else the model
+    prefix. The request dialect stays with the prefix (get_model_backend):
+    Strata speaks llama.cpp's, so its models keep "llamacpp/" and only the
+    name the logs give changes. Never raises."""
+    try:
+        return _LLM_SERVER_SEEN or get_model_backend(model_id or "")
+    except Exception:
+        return "llamacpp"
+
+
+# How the logs write each server; any other name as the server gives it.
+_LLM_SERVER_NAMES = {"llamacpp": "llama.cpp", "strata": "Strata", "ollama": "Ollama"}
+
+
+def _llm_server_name(model_id: str) -> str:
+    """_llm_server() as the logs write it ("llama.cpp", "Strata")."""
+    _s = _llm_server(model_id)
+    return _LLM_SERVER_NAMES.get(_s, _s)
+
+
+def _llm_log_id(model_id: str) -> str:
+    """A model as the logs name it: the one that answers and the server it
+    runs on ("qwen4-35b-a3b-compact via Strata"). The configured id
+    ("llamacpp/Qwen4-…") read as a llama.cpp model, and on Strata as one it
+    never loads: Strata serves its one model whatever is asked for."""
+    _name = _LLM_SOLE_MODEL or get_model_name(model_id or "")
+    return f"{_name} via {_llm_server_name(model_id)}"
+
+
 # What a thinking call samples with: Qwen4's recommendation for thinking
 # mode. Its non-thinking preset (temperature 0.7, presence_penalty 1.5 in
 # models.ini) and the 0.1-0.3 the call sites ask for are tuned for direct
@@ -12749,7 +12812,8 @@ class ContextBuilder:
             self._f._log_debug(
                 f"KV CACHE MISS detected: static block changed "
                 f"({last_hash} -> {new_prefix_hash}). "
-                f"llama.cpp will do a full prefill on this request."
+                f"{_llm_server_name(self._f.valves.llm_model)} will do a full "
+                f"prefill on this request."
             )
         elif not last_hash:
             self._f._log_debug(
@@ -12757,9 +12821,12 @@ class ContextBuilder:
                 f"static prefix established ({new_prefix_hash})."
             )
         else:
+            _m = self._f.valves.llm_model
             self._f._log_debug(
                 f"KV Cache: static prefix stable ({new_prefix_hash}). "
-                f"llama.cpp will reuse KV states for Block A."
+                f"{_llm_server_name(_m)} "
+                f"{'will' if _llm_server(_m) == 'llamacpp' else 'may'} "
+                f"reuse KV states for Block A."
             )
         pstate_raw["last_static_prefix_hash"] = new_prefix_hash
 
@@ -21675,7 +21742,7 @@ class LLMOrchestrator:
     _REPREFILL_MIN_TOKENS = 32768
 
     def _note_kv_reuse(
-        self, result: Any, label: Optional[str], system_prompt: str
+        self, result: Any, label: Optional[str], system_prompt: str, model: str = ""
     ) -> None:
         """Say when a call that carries the turn prefix paid for it again.
 
@@ -21686,7 +21753,9 @@ class LLMOrchestrator:
         Only calls whose system starts with the turn prefix are judged — one
         with a system of its own has nothing to reuse — and kv_prime, whose
         job is to fill the slot, is not. Logged with the turn metric
-        kv_reprefills; changes nothing about the call. Never raises.
+        kv_reprefills; changes nothing about the call. The reasons it gives
+        are llama.cpp's: on another server (_llm_server) it names the server
+        and gives none. Never raises.
         """
         try:
             _p = getattr(result, "prompt_n", None)
@@ -21707,11 +21776,17 @@ class LLMOrchestrator:
             ]
             if not any(str(system_prompt or "").startswith(_x) for _x in _shared):
                 return
+            _m = model or self._f.valves.llm_model
+            _why = (
+                "the turn prefix was not in the slot (server restart, eviction "
+                "or a changed prefix)"
+                if _llm_server(_m) == "llamacpp"
+                else f"{_llm_server_name(_m)} did not reuse the turn prefix"
+            )
             self._f._log_debug(
                 f"⚠️ {label or 'LLM call'}: {_p} prompt tokens processed anew, "
-                f"{_c} reused from the cache — the turn prefix was not in the "
-                f"slot (server restart, eviction or a changed prefix), and this "
-                f"call paid its prefill again"
+                f"{_c} reused from the cache — {_why}, and this call paid its "
+                f"prefill again"
             )
             self._f._bump_turn_metric("kv_reprefills")
         except Exception:
@@ -21804,7 +21879,8 @@ class LLMOrchestrator:
                         f"the server put the budget's closing sentence into "
                         f"the answer ({spliced}x, stripped) — a build that "
                         f"keeps counting the budget after the thinking ends "
-                        f"on its own; update llama.cpp",
+                        f"on its own; update "
+                        f"{_llm_server_name(self._f.valves.llm_model)}",
                     )
                 )
             if getattr(result, "answer_from_reasoning", False):
@@ -22423,7 +22499,7 @@ class LLMOrchestrator:
                     if not future.done():
                         future.set_result(cached)
                     self._f._log_debug(
-                        f"[LLM] {model}{label_str} (cached) "
+                        f"[LLM] {_llm_log_id(model)}{label_str} (cached) "
                         f"took {time.monotonic() - t_start:.3f}s "
                         f"(waited {t_acquired - t_start:.3f}s)"
                     )
@@ -22431,6 +22507,16 @@ class LLMOrchestrator:
                     if _note:
                         _note(label, getattr(cached, "content", ""), prompt)
                     return cached if return_meta else cached.content
+
+                # Who answers: asked once per process, for the logs only.
+                await _learn_llm_server(
+                    self._f.valves.LLM_BASE_URL,
+                    (
+                        self._f.valves.LLM_API_TOKEN
+                        or os.environ.get("LLM_API_TOKEN", "")
+                    ).strip(),
+                    model,
+                )
 
                 if endpoint_type is not None:
                     ep_type = endpoint_type
@@ -22442,7 +22528,7 @@ class LLMOrchestrator:
                 if self._f.tokenizer:
                     prompt_tokens = len(self._f.tokenizer.encode(prompt))
                     self._f._log_debug(
-                        f"LLM call to {model}{label_str} – "
+                        f"LLM call to {_llm_log_id(model)}{label_str} – "
                         f"prompt size: ~{prompt_tokens} tokens"
                     )
 
@@ -22474,12 +22560,18 @@ class LLMOrchestrator:
                         if _c is not None:
                             _c["split"] = _c.get("split", 0) + 1
                             if _c["split"] == 1:
+                                _where = (
+                                    "llama.cpp checkpoints where it ends, so "
+                                    "later calls this turn resume there"
+                                    if _llm_server(model) == "llamacpp"
+                                    else f"a boundary llama.cpp checkpoints "
+                                    f"at; {_llm_server_name(model)} is not "
+                                    f"known to"
+                                )
                                 self._f._log_debug(
                                     f"🧷 Shared turn context: "
                                     f"{len(_split_shared)} chars sent as "
-                                    f"their own user message — llama.cpp "
-                                    f"checkpoints where it ends, so later "
-                                    f"calls this turn resume there"
+                                    f"their own user message — {_where}"
                                 )
                     except Exception:
                         pass
@@ -22533,7 +22625,10 @@ class LLMOrchestrator:
                             system=system_prompt,
                             base_url=self._f.valves.LLM_BASE_URL,
                             model=model,
-                            api_token=self._f.valves.LLM_API_TOKEN,
+                            api_token=(
+                                self._f.valves.LLM_API_TOKEN
+                                or os.environ.get("LLM_API_TOKEN", "")
+                            ).strip(),
                             temperature=temperature,
                             max_tokens=max_tokens,
                             timeout=_http_timeout,
@@ -22567,7 +22662,7 @@ class LLMOrchestrator:
                                 f"{label or 'call'}: the stream was cut twice "
                                 f"without a finish_reason"
                             )
-                    self._note_kv_reuse(result, label, system_prompt)
+                    self._note_kv_reuse(result, label, system_prompt, model)
 
                     content = result.content if result else ""
                     if enable_thinking and result is not None:
@@ -22698,7 +22793,7 @@ class LLMOrchestrator:
                             else ""
                         )
                         self._f._log_debug(
-                            f"[LLM] {model}{label_str} – "
+                            f"[LLM] {_llm_log_id(model)}{label_str} – "
                             f"in:{in_tokens} out:{out_tokens} "
                             f"took {time.monotonic() - t_start:.3f}s "
                             f"(waited {t_acquired - t_start:.3f}s)"
@@ -55889,10 +55984,11 @@ class EpistemicStrategies:
 
         self._f._log_debug(
             f"peer_review: using external model "
-            f"'{self._f.valves.peer_review_model}'"
+            f"'{_llm_log_id(self._f.valves.peer_review_model)}'"
         )
         await self._f._emit_status(
-            f"🔍 Peer review with {self._f.valves.peer_review_model}..."
+            f"🔍 Peer review with "
+            f"{_llm_log_id(self._f.valves.peer_review_model)}..."
         )
 
         evidence_summary = self._f._meta_reasoning._format_raw_evidence_for_review(
@@ -56087,7 +56183,7 @@ class EpistemicStrategies:
                 "Independent review: " + "; ".join(peer_review.critiques[:3])
             )
             reviewer_note = (
-                f"(reviewed by {peer_review.reviewer_model})"
+                f"(reviewed by {_llm_log_id(peer_review.reviewer_model)})"
                 if peer_review.is_external
                 else "(internal review)"
             )
@@ -69656,8 +69752,11 @@ class MessageAssembler:
                 f"  TOTAL system tokens:          ~{total_system_tok} tokens"
             )
             self._f._log_debug(f"  Prefix hash (Block A):        {prefix_hash}")
+            _m = self._f.valves.llm_model
             self._f._log_debug(
-                "  → If hash matches previous:   KV cache HIT in llama.cpp"
+                f"  → If hash matches previous:   KV cache "
+                f"{'HIT' if _llm_server(_m) == 'llamacpp' else 'may HIT'} in "
+                f"{_llm_server_name(_m)}"
             )
             self._f._log_debug(
                 "  → If hash changed:            KV cache MISS, full prefill"
@@ -72718,7 +72817,8 @@ class BackgroundTaskManager:
             self._f._log_debug(
                 "Background tasks NOT resumed — a newer inlet paused them "
                 "after this outlet started (skipping bg launch to keep the "
-                "llama.cpp slot free for the active turn)"
+                f"{_llm_server_name(self._f.valves.llm_model)} slot free for "
+                "the active turn)"
             )
             return False
         self.set_paused(False)
@@ -75563,7 +75663,7 @@ class Valves(BaseModel):
 
     LLM_API_TOKEN: str = Field(
         default="",
-        description="Bearer token for the inference API. Leave empty for unauthenticated local servers.",
+        description="Bearer token for the inference API. Leave empty to use the LLM_API_TOKEN environment variable of the Open WebUI container, or for an unauthenticated local server.",
     )
 
     llm_model: str = Field(
