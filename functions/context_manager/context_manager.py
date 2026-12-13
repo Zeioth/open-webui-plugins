@@ -21214,6 +21214,26 @@ def _escape_free_key(text: str) -> str:
     return _escape_free(_bare_key(text))
 
 
+# A search fact that a name is absent from a body (_search_facts), as a
+# ruling quotes it; group 1 is the body.
+_ABSENCE_FACT_RE = re.compile(r"occurs 0 time\(s\) in the whole body of ([\w.]+)")
+
+
+# A name or a number of code, as an anchor's names reading reads it
+# (_names_key).
+_CODE_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+")
+
+
+def _names_key(text: str) -> str:
+    """A line, or an anchor, as its names and numbers alone, in order, each
+    one marked where it starts and ends, so a run of them is found whole
+    across lines (_bare_run joins them): what _anchor_readings' last
+    reading compares."""
+    return "".join(
+        f"\x00{_t}\x01" for _t in _CODE_TOKEN_RE.findall(_quote_key(text))
+    )
+
+
 def _anchor_readings(
     anchor: str,
 ) -> List[Tuple[str, List[str], Callable[[str], str]]]:
@@ -21227,7 +21247,14 @@ def _anchor_readings(
     `\\s*(?:\\.\\.\\.|…)`, the anchor round 40's claims about _ELISION_RE
     needed, is split at its "…" into one 13-char fragment, too short to be
     looked for alone. Then the same two escape-free (_escape_free), when
-    that changes the anchor and leaves it 4 chars or more."""
+    that changes the anchor and leaves it 4 chars or more. Last, an anchor
+    with no elision, read as its names and numbers alone, in order
+    (_names_key): round 44's judge cited line 66, `_searched =
+    list(_shown.values()) + list(_whole.values())`, with the anchor
+    `_shown.values() + list(_whole.values())`, one `)` dropped, and the
+    claim stayed open after it was asked again and copied the line the
+    same way. Taken only when it names something: three names or numbers,
+    or two of 10 chars together, one of them 4 chars or more."""
     _a = re.sub(r"\s+", "", anchor)
     _e = _escape_free(_a)
     _out: List[Tuple[str, List[str], Callable[[str], str]]] = []
@@ -21244,6 +21271,12 @@ def _anchor_readings(
                 _out.append(
                     ("elided" if _key is _bare_key else "elided escape-free", _fr, _key)
                 )
+    if not _ELISION_RE.search(_a):
+        _toks = _CODE_TOKEN_RE.findall(anchor)
+        if (len(_toks) >= 3 or sum(len(_t) for _t in _toks) >= 10) and any(
+            len(_t) >= 4 for _t in _toks
+        ) and len(_toks) >= 2:
+            _out.append(("names", [_names_key(anchor)], _names_key))
     return _out
 
 
@@ -21310,9 +21343,10 @@ def _anchor_lines(
     an anchor is looked for near the cited lines only: far from them a
     "..." is as likely the elision of a docstring (`resolve("EXPAND", ...)`)
     as code, and the elided reading, found once or not at all, decides
-    there. An escape-free reading (_escape_free) is looked for in the cited
-    lines alone: it forgives the copy, the stages after the first forgive
-    the numbers, and both at once is a guess — of 40,000 anchors cut from
+    there. An escape-free reading (_escape_free) and the names reading
+    (_names_key) are looked for in the cited lines alone: they forgive the
+    copy, the stages after the first forgive the numbers, and both at once
+    is a guess — of 40,000 anchors cut from
     this file, `trument = ""` cited a line off was read as `trument=` and
     landed on `instrument=self.instrument`. `reading`, when given,
     receives the name of the reading that found it.
@@ -21357,7 +21391,7 @@ def _anchor_lines(
         return []
 
     for _name, _fr, _key in _anchor_readings(anchor):
-        if _key is _escape_free_key:
+        if _key is _escape_free_key or _key is _names_key:
             _hit = nums if _has(nums, _fr, _key) else []
         else:
             _far = sum(len(_f) for _f in _fr) >= 15 and (
@@ -25136,6 +25170,7 @@ class AgenticEvidenceLedger:
             )
             if claim.subject:
                 claim.subject = self._real_subject(claim, project_id)
+            claim.subject = self._owner_by_locals(claim, project_id)
             _known_here = self._known_names(project_id)
             _known_bare = {_q.rsplit(".", 1)[-1] for _q in _known_here}
             for qid in claim.qids:
@@ -26160,6 +26195,87 @@ class AgenticEvidenceLedger:
         except Exception:
             pass
         return _s
+
+    def _owner_by_locals(self, claim: "LedgerClaim", project_id: str) -> str:
+        """The subject a claim's own names place it in, when the one it was
+        given is not one it writes.
+
+        A claim about a function's locals cites the nearest symbols the
+        index holds, since a local is in none of its names. Round 45's
+        conclusion said "every quote must be a substring of some key in
+        `_searched`" and "`all()` over `_flats` discards the whole verdict"
+        — both locals of _judge_once, both true — under _quote_found and
+        _ruling_quotes, and the judge refuted them on "«_searched» occurs 0
+        time(s) in the whole body of _quote_found".
+
+        So: when the claim's text does not write its subject, and the code
+        names it writes that the index does not hold (four chars or more,
+        no keyword or builtin) are all code of exactly one body read this
+        turn (_code_words: no comment or docstring) — the most specific,
+        a member over its class — that body is the subject, and it is cited.
+        A subject the claim writes, or whose own code holds those names,
+        stays. Never raises: the subject as given.
+        """
+        _s = claim.subject
+        try:
+            import builtins as _bi
+
+            _all = self._f._symbol_index.get_all_qualified_names(project_id) or set()
+            _bare_known = {_q.rsplit(".", 1)[-1] for _q in _all}
+            _names = [
+                _n
+                for _n in _code_names(claim.text)
+                if "." not in _n
+                and len(_n) >= 4
+                and _n not in _bare_known
+                and not keyword.iskeyword(_n)
+                and not hasattr(_bi, _n)
+            ]
+            if not _names:
+                return _s
+            _sb = _s.rsplit(".", 1)[-1] if _s else ""
+            if _sb and re.search(
+                r"(?<![\w.])" + re.escape(_sb) + r"(?!\w)", claim.text or ""
+            ):
+                return _s
+            _seen = sorted(getattr(self._f, "_bodies_seen_this_turn", None) or ())
+            if not _seen:
+                return _s
+            _brk = AgenticToolBroker(self._f)
+            # A body's code words, once per turn's source of it: every claim
+            # of a step asks the same thirty bodies.
+            _memo = getattr(self, "_code_words_memo", None)
+            if not isinstance(_memo, dict):
+                _memo = self._code_words_memo = {}
+            _own: List[str] = []
+            for _q in _seen:
+                try:
+                    _src = _brk.source_of(_q, project_id)
+                except Exception:
+                    _src = ""
+                _key = (_q, hash(_src))
+                if _key not in _memo:
+                    _memo[_key] = _code_words(_src) if _src else None
+                _w = _memo[_key]
+                if _w and all(_n in _w for _n in _names):
+                    _own.append(_q)
+            if not _own or _s in _own:
+                return _s
+            _own = [
+                _q for _q in _own if not any(_o.startswith(_q + ".") for _o in _own)
+            ]
+            if len(_own) != 1:
+                return _s
+            self._f._log_debug(
+                f"🤖 Ledger: subject '{_s or '(none)'}' is not one the claim "
+                f"writes; its names ({', '.join(_names[:3])}) are code of "
+                f"'{_own[0]}' alone among the bodies read — subject moved"
+            )
+            if _own[0] not in claim.qids:
+                claim.qids.append(_own[0])
+            return _own[0]
+        except Exception:
+            return _s
 
     def _canonical_qid(self, qid: str, project_id: str) -> str:
         """
@@ -27409,8 +27525,9 @@ class AgenticEvidenceVerifier:
         lines the quotes were read from, whose labels are the bodies the
         ruling rests on (AgenticEvidenceVerifier._judge_once). `loose`,
         when given, receives a note for each anchor found only by a reading
-        that forgives what JSON makes a judge escape (_escape_free), which
-        is looked for in the cited lines alone (_anchor_lines).
+        that forgives the copy — what JSON makes a judge escape
+        (_escape_free), or all but its names (_names_key) — which is looked
+        for in the cited lines alone (_anchor_lines).
         Returns (quotes, "lines" | "quote" | "unanchored" | "").
         """
         _cited = cited if cited is not None else getattr(self, "_cited", None) or {}
@@ -27446,8 +27563,11 @@ class AgenticEvidenceVerifier:
                     if used is not None:
                         used.append(_nums[0])
                     return ["\n".join(_wl[_run[0] : _run[1] + 1])], "lines"
-            if _hit and loose is not None and _read and "escape-free" in _read[0]:
+            if _hit and loose is not None and _read and (
+                "escape-free" in _read[0] or _read[0] == "names"
+            ):
                 loose.append(
+                    f"[{_read[0]}] "
                     f"«{str(rv.get('anchor', '') or '')[:60]}» in line "
                     f"{_hit[0]}: `{_cited[_hit[0]][1].strip()[:80]}`"
                 )
@@ -27487,8 +27607,13 @@ class AgenticEvidenceVerifier:
         bodies: Dict[str, str],
         aligned_prefix: str,
         sources: Optional[Dict[str, str]] = None,
+        settled: Optional[List[Any]] = None,
     ) -> Dict[int, Tuple[str, str]]:
         """Rule on every claim; return {index: (verdict, quote)}.
+
+        `settled`: claims the ledger already holds as confirmed, read
+        again beside a claim left open that shares their symbols
+        (_read_with_settled).
 
         In lots of at most _JUDGE_LOT_CLAIMS claims, each with its subjects'
         bodies and every supporting text: given 17 claims, round 18's
@@ -27502,6 +27627,8 @@ class AgenticEvidenceVerifier:
         """
         out: Dict[int, Tuple[str, str]] = {}
         self._citation_notes: Dict[int, str] = {}
+        # Each refutation's anchor, for its review (_answers_refutation).
+        self._refuting_anchors: Dict[int, str] = {}
         _extra = {_k: _v for _k, _v in bodies.items() if _k not in groups}
         _lots = self._judge_lots(groups, bodies)
         if len(_lots) > 1:
@@ -27526,8 +27653,13 @@ class AgenticEvidenceVerifier:
             _lb.update(_extra)
             return _lb
 
+        # The bodies each claim was last read with, for [JUDGE-OPEN].
+        _read_with: Dict[int, Dict[str, str]] = {}
         for _lot in _lots:
             _lb = _lot_bodies(_lot)
+            for _v in _lot.values():
+                for _n in _v:
+                    _read_with[_n] = _lb
             out.update(
                 await self._judge_once(claims, _lot, _lb, aligned_prefix, sources)
             )
@@ -27568,9 +27700,16 @@ class AgenticEvidenceVerifier:
             return out
 
         async def _settle() -> Dict[int, Tuple[str, str]]:
+            await self._read_missing_cited(
+                claims, groups, out, _read_with, aligned_prefix, sources
+            )
+            await self._read_with_settled(
+                claims, groups, out, _read_with, aligned_prefix, sources, settled
+            )
             await self._review_refutations(
                 claims, groups, bodies, out, _lot_bodies, aligned_prefix, sources
             )
+            self._log_open_multi(claims, groups, out, _read_with, sources)
             return _close()
 
         if not getattr(self._f.valves, "agentic_evidence_reask", True):
@@ -27607,6 +27746,9 @@ class AgenticEvidenceVerifier:
                 "does."
             )
             _lb = _lot_bodies(_lot)
+            for _v in _lot.values():
+                for _n in _v:
+                    _read_with[_n] = _lb
             _second = await self._judge_once(
                 claims, _lot, _lb, aligned_prefix, sources, note=_note
             )
@@ -27620,6 +27762,462 @@ class AgenticEvidenceVerifier:
             f"usable ruling — {_gained} settled"
         )
         return await _settle()
+
+    # At most this many claims read again for a cited body their lot lacked
+    # (_read_missing_cited): one call each.
+    _MISSING_CITED_MAX = 4
+
+    async def _read_missing_cited(
+        self,
+        claims: List["LedgerClaim"],
+        groups: Dict[str, List[int]],
+        out: Dict[int, Tuple[str, str]],
+        read_with: Dict[int, Dict[str, str]],
+        aligned_prefix: str,
+        sources: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Read again, once, a claim left indeterminate whose lot lacked a
+        body it cites — with that body, as the passages the claim is about.
+
+        A lot holds its subjects' bodies and the supporting texts, which
+        share agentic_evidence_support_chars in claim order: a cited symbol
+        no claim is filed under enters only there, and a long one or a late
+        claim's does not. Of the nine claims [JUDGE-OPEN] logged in rounds
+        45-50, two lacked a cited body: round 50's "_cut_census_this_turn
+        is only written by _count_cut and call_llm" was judged without
+        call_llm (≈2,500 lines), round 45's "_code_keys … the markdown
+        wrapper from _expand" without _expand. The other seven had every
+        cited body whole, and nothing here touches them.
+
+        Per claim (in index order, at most _MISSING_CITED_MAX): the bodies
+        it was read with, plus each cited body they lack, as
+        AgenticToolBroker.expand_for_claims returns it for the claim's text
+        (excerpted around it when long, the whole kept in `sources` for the
+        quote check). A settled ruling replaces the indeterminate one.
+        Edits `out` and `read_with` in place. Never raises.
+        """
+        try:
+            _pid = str(getattr(self, "project_id", "") or "")
+            if not _pid:
+                return
+
+            def _bare(_q: str) -> str:
+                return str(_q).rsplit(".", 1)[-1]
+
+            _todo: List[Tuple[str, int, List[str]]] = []
+            for _s, _idxs in groups.items():
+                for _n in _idxs:
+                    if out.get(_n, ("indeterminate",))[0] != "indeterminate":
+                        continue
+                    if not 1 <= _n <= len(claims) or _n not in read_with:
+                        continue
+                    _cl = claims[_n - 1]
+                    _held = {_bare(_k) for _k in read_with[_n]}
+                    _lack = [
+                        _c
+                        for _c in dict.fromkeys(
+                            str(_c)
+                            for _c in (
+                                getattr(_cl, "cites", None)
+                                or getattr(_cl, "valid_qids", None)
+                                or []
+                            )
+                            if _c
+                        )
+                        if _bare(_c) not in _held
+                        # A class is the container of what a claim is
+                        # about, not a body that settles it.
+                        and not re.fullmatch(r"[A-Z]\w*", _c)
+                    ]
+                    if _lack:
+                        _todo.append((_s, _n, _lack))
+            if not _todo:
+                return
+            _todo.sort(key=lambda _t: _t[1])
+            _brk = AgenticToolBroker(self._f)
+            _srcs: Dict[str, str] = dict(sources or {})
+            _bump = getattr(self._f, "_bump_turn_metric", None) or (
+                lambda *_a, **_k: None
+            )
+            _read = _settled = 0
+            for _s, _n, _lack in _todo[: self._MISSING_CITED_MAX]:
+                _text = str(claims[_n - 1].text or "")
+                _lb = dict(read_with[_n])
+                _added: List[str] = []
+                for _c in _lack:
+                    try:
+                        _b = _brk.expand_for_claims(_c, _pid, [_text], _srcs)
+                    except Exception:
+                        _b = ""
+                    if not _b or _b.startswith("[EXPAND"):
+                        continue
+                    _lb[_c] = _b
+                    _added.append(_c)
+                if not _added:
+                    continue
+                _read += 1
+                read_with[_n] = _lb
+                _note = (
+                    "SECOND READING. Claim "
+                    f"{_n} cites {', '.join(_added)}, whose body the previous "
+                    "reading did not have; it is below now. Rule on the claim."
+                )
+                try:
+                    _v = (
+                        await self._judge_once(
+                            claims, {_s: [_n]}, _lb, aligned_prefix, _srcs, note=_note
+                        )
+                    ).get(_n)
+                except Exception:
+                    _v = None
+                _ok = bool(_v) and _v[0] in ("supported", "contradicted")
+                if _ok:
+                    out[_n] = _v
+                    _settled += 1
+                self._f._log_debug(
+                    f"🤖 Evidence: C{_n} read again with {', '.join(_added)}, "
+                    f"a cited body its lot lacked — "
+                    + (_v[0] if _ok else "still unsettled")
+                )
+            if _read:
+                _bump("judge_missing_cited_read", _read)
+                _bump("judge_missing_cited_settled", _settled)
+        except Exception as _e:
+            self._f._log_debug(f"🤖 Evidence: missing cited bodies not read ({_e!r})")
+
+    # At most this many claims read again beside the facts verified this
+    # turn (_read_with_settled): one call each.
+    _SETTLED_READ_MAX = 4
+    # At most this many facts listed for one claim, and bodies added for them.
+    _SETTLED_FACTS_MAX = 8
+    _SETTLED_BODIES_MAX = 4
+
+    async def _read_with_settled(
+        self,
+        claims: List["LedgerClaim"],
+        groups: Dict[str, List[int]],
+        out: Dict[int, Tuple[str, str]],
+        read_with: Dict[int, Dict[str, str]],
+        aligned_prefix: str,
+        sources: Optional[Dict[str, str]] = None,
+        settled: Optional[List[Any]] = None,
+    ) -> None:
+        """Read again, once, a claim left indeterminate beside the facts
+        about its symbols that this turn already verified.
+
+        Each reading sees the bodies of its lot and nothing of what the
+        turn settled. Round 51 left three claims open that the same turn
+        had verified in parts: "_bare_key … stricter than _quote_key,
+        which collapses whitespace" beside a confirmed twin that cited two
+        more names, so the fold never compared them; "_quote_in delegates
+        for each key of the tuple _code_keys returns", whose parts were
+        three confirmed claims, the link in _judge_once's `_shown = {s:
+        _code_keys(b) …}`; and "_expand wraps every body … so the wrapper
+        reaches _code_keys" beside that same confirmed line.
+
+        Per claim (index order, at most _SETTLED_READ_MAX): the facts —
+        `settled` confirmed by a body or the graph, and the claims this
+        call supported — that cite a symbol it cites (classes aside), the
+        most shared first, at most _SETTLED_FACTS_MAX; the bodies it was
+        read with, plus the bodies of those facts' subjects it lacks
+        (expand_for_claims, about the claim and the fact; at most
+        _SETTLED_BODIES_MAX); the facts listed in the note, not as a body,
+        so no line of the list can be quoted. Those facts' bodies may
+        support it beside a line of its own (_judge_once `admit`); a
+        refutation is read as any other. A settled ruling replaces the
+        indeterminate one. Edits `out` and `read_with` in place. Never
+        raises.
+        """
+        try:
+            _pid = str(getattr(self, "project_id", "") or "")
+            if not _pid:
+                return
+
+            def _bare(_q: str) -> str:
+                return str(_q).rsplit(".", 1)[-1]
+
+            def _cites(_c: Any) -> Set[str]:
+                return {
+                    _bare(_q)
+                    for _q in (
+                        getattr(_c, "cites", None)
+                        or getattr(_c, "valid_qids", None)
+                        or []
+                    )
+                    if _q and not re.fullmatch(r"[A-Z]\w*", str(_q))
+                }
+
+            # (text, subject, cites, how it was verified)
+            _facts: List[Tuple[str, str, Set[str], str]] = []
+            for _c in settled or ():
+                if getattr(_c, "verification", "") != "confirmed":
+                    continue
+                if AgenticEvidenceLedger.bucket_of(_c) not in ("hard", "structural"):
+                    continue
+                _facts.append(
+                    (
+                        " ".join(str(_c.text or "").split()),
+                        str(getattr(_c, "subject", "") or ""),
+                        _cites(_c),
+                        " ".join(str(getattr(_c, "verification_detail", "") or "").split()),
+                    )
+                )
+            for _s, _idxs in groups.items():
+                for _m in _idxs:
+                    _v = out.get(_m)
+                    if _v and _v[0] == "supported" and 1 <= _m <= len(claims):
+                        _facts.append(
+                            (
+                                " ".join(str(claims[_m - 1].text or "").split()),
+                                _s,
+                                _cites(claims[_m - 1]),
+                                f"body of {_s} read: '{' '.join(str(_v[1]).split())[:200]}'",
+                            )
+                        )
+            if not _facts:
+                return
+            _todo: List[Tuple[str, int, List[Tuple[str, str, Set[str], str]]]] = []
+            for _s, _idxs in groups.items():
+                for _n in _idxs:
+                    if out.get(_n, ("indeterminate",))[0] != "indeterminate":
+                        continue
+                    if not 1 <= _n <= len(claims) or _n not in read_with:
+                        continue
+                    _mine = _cites(claims[_n - 1])
+                    _txt = " ".join(str(claims[_n - 1].text or "").split())
+                    _near = sorted(
+                        (
+                            _f
+                            for _f in _facts
+                            if _f[0] != _txt and _f[2] & _mine and _f[1]
+                        ),
+                        key=lambda _f: -len(_f[2] & _mine),
+                    )
+                    _seen_t: Set[str] = set()
+                    _near = [
+                        _f
+                        for _f in _near
+                        if not (_f[0] in _seen_t or _seen_t.add(_f[0]))
+                    ][: self._SETTLED_FACTS_MAX]
+                    if _near:
+                        _todo.append((_s, _n, _near))
+            if not _todo:
+                return
+            _todo.sort(key=lambda _t: _t[1])
+            _brk = AgenticToolBroker(self._f)
+            _srcs: Dict[str, str] = dict(sources or {})
+            _bump = getattr(self._f, "_bump_turn_metric", None) or (
+                lambda *_a, **_k: None
+            )
+            _read = _settled_n = 0
+            for _s, _n, _near in _todo[: self._SETTLED_READ_MAX]:
+                _text = str(claims[_n - 1].text or "")
+                _lb = dict(read_with[_n])
+                _held = {_bare(_k): _k for _k in _lb}
+                _admit: Set[str] = set()
+                _added = 0
+                for _ft, _fs, _fc, _fd in _near:
+                    if _bare(_fs) == _bare(_s):
+                        continue
+                    if _bare(_fs) in _held:
+                        _admit.add(_held[_bare(_fs)])
+                        continue
+                    if _added >= self._SETTLED_BODIES_MAX:
+                        continue
+                    try:
+                        _b = _brk.expand_for_claims(_fs, _pid, [_text, _ft], _srcs)
+                    except Exception:
+                        _b = ""
+                    if not _b or _b.startswith("[EXPAND"):
+                        continue
+                    _lb[_fs] = _b
+                    _held[_bare(_fs)] = _fs
+                    _admit.add(_fs)
+                    _added += 1
+                _read += 1
+                read_with[_n] = _lb
+                _note = (
+                    "SECOND READING. Facts already verified against the code "
+                    "this turn, about symbols claim "
+                    f"{_n} cites:\n"
+                    + "\n".join(f"- {_ft} ({_fd[:220]})" for _ft, _fs, _fc, _fd in _near)
+                    + "\nA claim that restates or combines them is settled by "
+                    "the numbered lines they were verified on — cite at least "
+                    "one line of the claim's own subject, and the lines of "
+                    "the other bodies that hold the rest. A claim that says "
+                    "more than these lines show stays indeterminate. Rule on "
+                    f"claim {_n} only."
+                )
+                try:
+                    _v = (
+                        await self._judge_once(
+                            claims,
+                            {_s: [_n]},
+                            _lb,
+                            aligned_prefix,
+                            _srcs,
+                            note=_note,
+                            admit={_n: _admit},
+                        )
+                    ).get(_n)
+                except Exception:
+                    _v = None
+                _ok = bool(_v) and _v[0] in ("supported", "contradicted")
+                if _ok:
+                    out[_n] = _v
+                    _settled_n += 1
+                self._f._log_debug(
+                    f"🤖 Evidence: C{_n} read again beside {len(_near)} fact(s) "
+                    f"verified this turn"
+                    + (f", with {_added} of their bodies" if _added else "")
+                    + " — "
+                    + (_v[0] if _ok else "still unsettled")
+                )
+            if _read:
+                _bump("judge_settled_read", _read)
+                _bump("judge_settled_settled", _settled_n)
+        except Exception as _e:
+            self._f._log_debug(
+                f"🤖 Evidence: reading beside verified facts skipped ({_e!r})"
+            )
+
+    def _log_open_multi(
+        self,
+        claims: List["LedgerClaim"],
+        groups: Dict[str, List[int]],
+        out: Dict[int, Tuple[str, str]],
+        read_with: Dict[int, Dict[str, str]],
+        sources: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """[JUDGE-OPEN]: for each claim citing two symbols or more that the
+        judge left indeterminate, what it was read with — a diagnostic, it
+        changes no verdict.
+
+        Round 44 left four such claims open ("_quote_in delegates for each
+        key of the tuple _code_keys returns"), and the dump keeps the
+        judge's answers, not its prompts: whether a cited body was missing,
+        an excerpt left out the lines naming the other symbols, the link
+        sat in a third body calling both, or the judge read it all and
+        would not rule, could not be told apart. Per cited symbol: its
+        body in the lot or not; an excerpt, and which other cited names its
+        whole source holds but the excerpt does not; and, per pair neither
+        of which calls the other, a caller of both outside the lot. Counts
+        go to the turn metrics. Never raises.
+        """
+        try:
+            _pid = str(getattr(self, "project_id", "") or "")
+            _idx = getattr(self._f, "_symbol_index", None)
+
+            def _bare(_q: str) -> str:
+                return str(_q).rsplit(".", 1)[-1]
+
+            def _callers(_q: str) -> Set[str]:
+                if _idx is None or not _pid:
+                    return set()
+                try:
+                    return set(_idx.get_callers(_bare(_q), _pid) or ())
+                except Exception:
+                    return set()
+
+            _n_multi = _n_missing = _n_cut = _n_junction = 0
+            for _s, _idxs in groups.items():
+                for _n in _idxs:
+                    if out.get(_n, ("indeterminate",))[0] != "indeterminate":
+                        continue
+                    if not 1 <= _n <= len(claims):
+                        continue
+                    _cl = claims[_n - 1]
+                    _cites = list(
+                        dict.fromkeys(
+                            str(_c)
+                            for _c in (
+                                getattr(_cl, "cites", None)
+                                or getattr(_cl, "valid_qids", None)
+                                or []
+                            )
+                            if _c
+                        )
+                    )
+                    if len(_cites) < 2:
+                        continue
+                    _n_multi += 1
+                    _lb = read_with.get(_n) or {}
+                    _parts: List[str] = []
+                    _inlot: Dict[str, str] = {}
+                    for _c in _cites:
+                        _k = _c if _c in _lb else next(
+                            (_x for _x in _lb if _bare(_x) == _bare(_c)), ""
+                        )
+                        if not _k:
+                            _n_missing += 1
+                            _parts.append(f"{_c} (not in the lot)")
+                            continue
+                        _inlot[_c] = _k
+                        _whole = str((sources or {}).get(_k) or "")
+                        _shown = str(_lb[_k] or "")
+                        if _whole and len(_whole) > len(_shown):
+                            _left = [
+                                _bare(_o)
+                                for _o in _cites
+                                if _o != _c
+                                and _symbol_named_in(_bare(_o), _whole)
+                                and not _symbol_named_in(_bare(_o), _shown)
+                            ]
+                            if _left:
+                                _n_cut += 1
+                            _parts.append(
+                                f"{_c} (excerpt"
+                                + (
+                                    f", lines naming {', '.join(_left)} left out"
+                                    if _left
+                                    else ""
+                                )
+                                + ")"
+                            )
+                        else:
+                            _parts.append(f"{_c} (whole)")
+                    _links: List[str] = []
+                    for _i, _a in enumerate(_cites):
+                        for _b in _cites[_i + 1 :]:
+                            _ca, _cb = _callers(_a), _callers(_b)
+                            if {_bare(_x) for _x in _ca} & {_bare(_b)} or {
+                                _bare(_x) for _x in _cb
+                            } & {_bare(_a)}:
+                                continue
+                            _both = sorted(
+                                _x
+                                for _x in _ca & _cb
+                                if _x not in _lb
+                                and _bare(_x) not in {_bare(_y) for _y in _lb}
+                            )
+                            if _both:
+                                _links.append(
+                                    f"{_bare(_a)}+{_bare(_b)} ← {_both[0]}"
+                                    + (f" (+{len(_both) - 1})" if len(_both) > 1 else "")
+                                )
+                    if _links:
+                        _n_junction += 1
+                    self._f._log_debug(
+                        f"[JUDGE-OPEN] C{_n} "
+                        f"«{' '.join(str(_cl.text or '').split())[:90]}» · "
+                        + "; ".join(_parts)
+                        + (
+                            " · caller of both outside the lot: "
+                            + "; ".join(_links[:2])
+                            if _links
+                            else ""
+                        )
+                    )
+            if _n_multi:
+                _bump = getattr(self._f, "_bump_turn_metric", None) or (
+                    lambda *_a, **_k: None
+                )
+                _bump("judge_open_multi", _n_multi)
+                _bump("judge_open_multi_missing", _n_missing)
+                _bump("judge_open_multi_cut", _n_cut)
+                _bump("judge_open_multi_junction", _n_junction)
+        except Exception as _e:
+            self._f._log_debug(f"[JUDGE-OPEN] skipped ({_e!r})")
 
     async def _review_refutations(
         self,
@@ -27647,6 +28245,19 @@ class AgenticEvidenceVerifier:
         disagree and the claim is "disputed" — open, as a body read that
         does not settle it (apply). A second call that returns no usable
         ruling settles nothing either way, so the first stands, counted
+        apart.
+
+        A support answers a refutation only when it read the lines the
+        refutation rests on (_answers_refutation). Round 44 lost both its
+        disputed refutations to a second reading that supported the half of
+        the claim it could see: "_own_shown checks only the excerpted
+        version", refuted on `_own_whole = _whole.get(...)`, came back
+        supported on `_own_shown = ...`; "the elision filter causes a false
+        negative even when the quote is in the body", refuted on `if
+        quote_key in body_key: return True`, came back supported on
+        `_ELISION_RE.split`. Round 40's misreadings were the line the claim
+        described, which its second reading cites too: still disputed. A
+        support from other lines leaves the refutation standing, counted
         apart. Edits `out` in place. Never raises.
         """
         if not getattr(self._f.valves, "agentic_evidence_refutation_review", True):
@@ -27660,7 +28271,7 @@ class AgenticEvidenceVerifier:
         ]
         if not _against:
             return
-        _kept = _disputed = _unread = 0
+        _kept = _disputed = _unread = _unanswered = 0
         for _s, _n in _against:
             _lot = {_s: [_n]}
             try:
@@ -27671,6 +28282,7 @@ class AgenticEvidenceVerifier:
                     aligned_prefix,
                     sources,
                     note=self._REVIEW_NOTE,
+                    whole_quotes=True,
                 )
             except Exception:
                 _second = {}
@@ -27679,6 +28291,18 @@ class AgenticEvidenceVerifier:
                 _unread += 1
             elif _v[0] == "contradicted":
                 _kept += 1
+            elif _v[0] == "supported" and not self._answers_refutation(
+                out[_n][1],
+                _v[1],
+                (getattr(self, "_refuting_anchors", None) or {}).get(_n, ""),
+            ):
+                _unanswered += 1
+                self._f._log_debug(
+                    f"🤖 Evidence: refutation not answered — C{_n}'s second "
+                    f"reading supported it on '{_v[1][:80]}', not on the "
+                    f"lines it was refuted on ('{out[_n][1][:80]}') — the "
+                    f"refutation stands"
+                )
             else:
                 _disputed += 1
                 out[_n] = ("disputed", out[_n][1])
@@ -27696,11 +28320,68 @@ class AgenticEvidenceVerifier:
         _bump("judge_refutations_reviewed", len(_against))
         _bump("judge_refutations_kept", _kept)
         _bump("judge_refutations_disputed", _disputed)
+        _bump("judge_refutations_unanswered", _unanswered)
         self._f._log_debug(
             f"🤖 Evidence: {len(_against)} refutation(s) read again — "
-            f"{_kept} reproduced, {_disputed} disputed, {_unread} without a "
-            f"usable second ruling (kept)"
+            f"{_kept} reproduced, {_disputed} disputed, {_unanswered} "
+            f"supported on other lines (kept), {_unread} without a usable "
+            f"second ruling (kept)"
         )
+
+    @staticmethod
+    def _answers_refutation(refuting: str, second: str, anchor: str = "") -> bool:
+        """True when a second ruling's quote holds the lines the refutation
+        rests on (_review_refutations): those its anchor sits on, or, with
+        no anchor placed among them, every line it quotes.
+
+        Round 45 kept a false refutation of "_quote_found falls back to
+        elision only when the quote carries a marker": refuted on four
+        lines, anchored on `if quote_key in body_key:`, supported on three
+        of them — the one left out, `_frags = [`, only opened a list. What
+        a refutation rests on is its anchor; the lines around it are where
+        the judge was reading. Round 44's two lost refutations still stand:
+        their anchors (`_own_whole = …`, `if quote_key in body_key: return
+        True`) were on lines the support did not quote.
+
+        The anchor is placed as _anchor_lines places one: in one line, or
+        a run of them, read whole (_bare_key), else by its names
+        (_names_key). Both are quotes as _judge_once keeps them, lines
+        joined by ⏎; a refutation's last line may be cut
+        (_REFUTING_DETAIL_CHARS), and a cut line is still found inside the
+        whole one. Compared as quote keys, so whitespace and quote style do
+        not decide it. A refutation that quotes nothing has nothing to
+        answer: True.
+        """
+        _raw = [_l for _l in str(refuting or "").split("⏎") if _quote_key(_l)]
+        if not _raw:
+            return True
+        _keys = [_quote_key(_l) for _l in _raw]
+        _rest = _keys
+        _a = _quote_key(anchor)
+        if _a:
+            _placed: List[int] = []
+            for _read in (_bare_key, _names_key):
+                _ak = _read(_a)
+                if not _ak:
+                    continue
+                _lk = [_read(_l) for _l in _raw]
+                for _w in range(1, len(_lk) + 1):
+                    _placed = next(
+                        (
+                            list(range(_i, _i + _w))
+                            for _i in range(len(_lk) - _w + 1)
+                            if _ak in "".join(_lk[_i : _i + _w])
+                        ),
+                        [],
+                    )
+                    if _placed:
+                        break
+                if _placed:
+                    break
+            if _placed:
+                _rest = [_keys[_i] for _i in _placed]
+        _seen = _quote_key(second)
+        return bool(_seen) and all(_k in _seen for _k in _rest)
 
     # The second reading of a contradicted ruling (_review_refutations). It
     # does not say what the first reading ruled: a reader told it was
@@ -27742,8 +28423,15 @@ class AgenticEvidenceVerifier:
         aligned_prefix: str,
         sources: Optional[Dict[str, str]] = None,
         note: str = "",
+        whole_quotes: bool = False,
+        admit: Optional[Dict[int, Set[str]]] = None,
     ) -> Dict[int, Tuple[str, str]]:
         """Ask once for these claims; return {index: (verdict, quote)}.
+
+        `whole_quotes` keeps a support's quote uncut, for a caller that
+        compares it line by line (_review_refutations). `admit` names, per
+        claim, the bodies whose lines may support it beside its own, as
+        long as one quoted line is its own (_read_with_settled).
 
         Verdicts whose quote is absent from the body are dropped rather
         than downgraded silently, because a quote that is not in the code
@@ -27872,6 +28560,7 @@ class AgenticEvidenceVerifier:
             return _uses_memo[_s]
 
         _via_uses = 0
+        _via_facts = 0
         _via_call = 0
         _by_lines = 0
         _derived: List[str] = []
@@ -28000,6 +28689,27 @@ class AgenticEvidenceVerifier:
                 ):
                     _via_uses += 1
                     _outside = []
+                # A claim that combines facts verified this turn may be
+                # supported by the lines those facts were read in, beside a
+                # line of its own subject (_read_with_settled): round 51's
+                # "_quote_in delegates for each key of the tuple _code_keys
+                # returns" holds by _quote_in's own `any(...)` and by
+                # _judge_once's `_shown = {s: _code_keys(b) …}`, verified
+                # already. Never for a refutation, which needs the subject's
+                # own code.
+                if (
+                    _outside
+                    and admit
+                    and verdict == "supported"
+                    and len(_outside) < len(_flats)
+                ):
+                    _ok = [_k for _k in (admit.get(n) or ()) if _k in _shown]
+                    if _ok and all(
+                        any(_quote_in(_q, _shown[_k]) for _k in _ok)
+                        for _q in _outside
+                    ):
+                        _via_facts += 1
+                        _outside = []
                 # The other direction: a claim that cites the caller as well
                 # as the subject may quote the call. "_shown maps each subject
                 # to _code_keys(bodies[s]), producing two keys" is half read in
@@ -28036,10 +28746,21 @@ class AgenticEvidenceVerifier:
                     # dropped: the body was read, so the claim lands in
                     # `read`. Relational claims keep their cross-body
                     # reading.
+                    #
+                    # A refutation is held to the same rule whatever the
+                    # claim's kind: round 51 refuted "_ELISION_RE is
+                    # re.compile(r'\s*(?:\.\.\.|…)\s*')" — true, and
+                    # filed structural — on `_ELISION_RE.split(quote_key)`,
+                    # a line of _quote_found that uses it, and its review,
+                    # which supported it on the definition, could not
+                    # answer a line it had no reason to quote. What a
+                    # symbol is, is in its own code; only a claim that
+                    # asserts a call (_call_target) reads another body.
                     _cl = claims[n - 1]
-                    if getattr(
-                        _cl, "claim_kind", ""
-                    ) == "behavioural" and not _call_target(_cl.text):
+                    if (
+                        getattr(_cl, "claim_kind", "") == "behavioural"
+                        or verdict == "contradicted"
+                    ) and not _call_target(_cl.text):
                         _own_only += 1
                         out[n] = (
                             "indeterminate",
@@ -28077,9 +28798,18 @@ class AgenticEvidenceVerifier:
             # without a cap" citing lines 44-60, the runaway cap on 52-54,
             # and the quote, cut at 200, ended inside line 48 — all the
             # outline written again was shown.
+            _anchors = getattr(self, "_refuting_anchors", None)
+            if verdict == "contradicted" and not whole_quotes and isinstance(
+                _anchors, dict
+            ):
+                _anchors[n] = str(rv.get("anchor", "") or "")
             out[n] = (
                 verdict,
-                quote[: _REFUTING_DETAIL_CHARS if verdict == "contradicted" else 200],
+                quote
+                if whole_quotes
+                else quote[
+                    : _REFUTING_DETAIL_CHARS if verdict == "contradicted" else 200
+                ],
             )
         if dropped:
             # Two failures, told apart: an anchor not on the lines cited
@@ -28099,9 +28829,10 @@ class AgenticEvidenceVerifier:
             )
         if _loose:
             self._f._log_debug(
-                f"🤖 Evidence: {len(_loose)} anchor(s) found only without the "
-                f"escapes and quote marks the judge copied badly — the line "
-                f"is read back from the prompt: " + "; ".join(_loose[:2])
+                f"🤖 Evidence: {len(_loose)} anchor(s) found only as the judge "
+                f"miscopied them — without their escapes and quote marks, or "
+                f"by their names alone — in the lines cited; the line is "
+                f"read back from the prompt: " + "; ".join(_loose[:2])
             )
         if _derived:
             # The text of the cited lines is the quote: recorded for the
@@ -28131,6 +28862,13 @@ class AgenticEvidenceVerifier:
         _bump = getattr(self._f, "_bump_turn_metric", None) or (
             lambda *_a, **_k: None
         )
+        if _via_facts:
+            _bump("judge_via_facts", _via_facts)
+            self._f._log_debug(
+                f"🤖 Evidence: {_via_facts} verdict(s) supported by a line of "
+                f"the subject's own body and the lines of facts verified this "
+                f"turn"
+            )
         if _via_uses:
             _bump("judge_via_uses", _via_uses)
             self._f._log_debug(
@@ -28145,9 +28883,10 @@ class AgenticEvidenceVerifier:
             )
         if _own_only:
             self._f._log_debug(
-                f"🤖 Evidence: {_own_only} behavioural verdict(s) demoted "
-                f"to indeterminate — the quote came from another symbol's "
-                f"body, which cannot settle what this symbol does"
+                f"🤖 Evidence: {_own_only} verdict(s) demoted to "
+                f"indeterminate (behavioural, or a refutation) — the quote "
+                f"came from another symbol's body, which cannot settle what "
+                f"this symbol does or is"
             )
         if offtopic:
             self._f._log_debug(
@@ -28160,6 +28899,33 @@ class AgenticEvidenceVerifier:
                 f"🤖 Evidence: {unindexed} verdict(s) named no claim and "
                 f"could not be placed — {len(out)} of {len(raw)} ruling(s) "
                 f"reached the ledger"
+            )
+        # A name absent from a body refutes a claim about that body: one
+        # whose text does not write it is about some other code. Round 45
+        # refuted "every quote must be a substring of some key in
+        # `_searched`" — a local of _judge_once — on "«_searched» occurs 0
+        # time(s) in the whole body of _quote_found", the body the claim
+        # had been filed under; its second reading read the same body.
+        _absent_off = 0
+        for _n, (_v, _q) in list(out.items()):
+            if _v != "contradicted" or not 1 <= _n <= len(claims):
+                continue
+            _m = _ABSENCE_FACT_RE.search(str(_q or ""))
+            if not _m:
+                continue
+            _body = _m.group(1).rsplit(".", 1)[-1]
+            if re.search(
+                r"(?<![\w.])" + re.escape(_body) + r"(?!\w)",
+                str(claims[_n - 1].text or ""),
+            ):
+                continue
+            out[_n] = ("indeterminate", "")
+            _absent_off += 1
+        if _absent_off:
+            _bump("judge_absence_offbody", _absent_off)
+            self._f._log_debug(
+                f"🤖 Evidence: {_absent_off} refutation(s) rested on a name "
+                f"absent from a body the claim does not write — indeterminate"
             )
         # Only bodies keyed by a symbol's name: a supporting text keyed by a
         # description (call sites, search facts) is no zone's.
@@ -28342,8 +29108,9 @@ class AgenticEvidenceVerifier:
             )
         if _loose:
             self._f._log_debug(
-                f"🤖 Forge {purpose}: {len(_loose)} anchor(s) found only "
-                f"without the escapes and quote marks the judge copied badly: "
+                f"🤖 Forge {purpose}: {len(_loose)} anchor(s) found only as "
+                f"the judge miscopied them — without their escapes and quote "
+                f"marks, or by their names alone — in the lines cited: "
                 + "; ".join(_loose[:2])
             )
         return out
@@ -28748,7 +29515,16 @@ class AgenticStaticVerifier:
                         )
                     )
                     _verdicts = await _ev.judge(
-                        claims, _groups, _bodies, aligned_prefix, _whole_bodies
+                        claims,
+                        _groups,
+                        _bodies,
+                        aligned_prefix,
+                        _whole_bodies,
+                        settled=[
+                            _c
+                            for _c in ledger.claims
+                            if _c.verification == "confirmed"
+                        ],
                     )
                     _ev.tally_shortened(_groups, _bodies, _verdicts)
                     _settled = _ev.apply(claims, _verdicts, project_id)
@@ -41192,9 +41968,10 @@ class AgenticOrchestrator:
         finding no claim of its own, let it stand.
 
         Returns the claims the conclusion makes by verdict — "refuted",
-        "open" (no check settled it), "held" — and "new", those this check
-        put in the ledger; None when there was nothing to check. Never
-        raises: None.
+        "open" (no check settled it), "inference" (the judge read it as no
+        fact about the code), "held" — and "new", those this check put in
+        the ledger; None when there was nothing to check. Never raises:
+        None.
         """
         try:
             if not getattr(self._f.valves, "agentic_conclusion_check", True):
@@ -41296,7 +42073,18 @@ class AgenticOrchestrator:
                 and AgenticEvidenceLedger.bucket_of(_c)
                 in ("read", "blind", "uncovered", "unoperationalizable")
             ]
-            _off = {id(_c) for _c in _refuted + _open}
+            # An inference is no fact the code confirmed. Shown as held,
+            # round 44's "the page does not confirm that the elision filter
+            # causes false negatives" reached the rewrite as ✓ and came back
+            # as "the code confirms the elision filter is the cause".
+            _settled_off = {id(_x) for _x in _refuted + _open}
+            _inferred = [
+                _c
+                for _c in _said
+                if id(_c) not in _settled_off
+                and AgenticEvidenceLedger.bucket_of(_c) == "inference"
+            ]
+            _off = {id(_c) for _c in _refuted + _open + _inferred}
             _restated = len(_said) - len(_new)
             self._f._bump_turn_metric("conclusion_claims", len(_said))
             self._f._bump_turn_metric("conclusion_refuted", len(_refuted))
@@ -41317,6 +42105,7 @@ class AgenticOrchestrator:
             return {
                 "refuted": _refuted,
                 "open": _open,
+                "inference": _inferred,
                 "held": [_c for _c in _said if id(_c) not in _off],
                 "new": _new,
             }
@@ -41342,7 +42131,12 @@ class AgenticOrchestrator:
         """
         try:
             _rows: List[str] = []
-            for _mark, _key in (("✗", "refuted"), ("?", "open"), ("✓", "held")):
+            for _mark, _key in (
+                ("✗", "refuted"),
+                ("?", "open"),
+                ("?", "inference"),
+                ("✓", "held"),
+            ):
                 for _c in verdicts.get(_key) or []:
                     _t = " ".join(str(_c.text or "").split())
                     _d = (
@@ -41398,7 +42192,9 @@ class AgenticOrchestrator:
     ) -> None:
         """Check the outline's conclusion and, while it does not stand, write
         it again — it alone — and check that, at most
-        _CONCLUSION_REWRITES_MAX times.
+        _CONCLUSION_REWRITES_MAX times. A claim only left unsettled asks for
+        one rewrite; a version written again is written over once more only
+        for what the code refuted in it.
 
         Round 30 wrote the whole outline again, once, and checked nothing it
         wrote: the second turn's said the refuted "sin tope (None)" again,
@@ -41428,6 +42224,18 @@ class AgenticOrchestrator:
                         "🤖 Outline: the conclusion stands — every claim it "
                         "makes held"
                         + (f", after {_pass} rewrite(s)" if _pass else "")
+                    )
+                    break
+                # After a rewrite, a claim still open is one it was asked to
+                # call unverified, and nothing it wrote is false. Written
+                # again, round 44's hedged conclusion came back asserting a
+                # cause, which the check refuted, and the whole of it was
+                # replaced. A second rewrite is for what the code refuted.
+                if _pass and not _v["refuted"]:
+                    self._f._log_debug(
+                        f"🤖 Outline: the conclusion stands as written again "
+                        f"— {len(_v['open'])} claim(s) it leaves unsettled, "
+                        f"nothing refuted"
                     )
                     break
                 if _pass == _CONCLUSION_REWRITES_MAX:
@@ -81336,7 +82144,15 @@ class Filter:
                     f"cross-body {_i('judge_cross_body')} · refutations "
                     f"reproduced {_i('judge_refutations_kept')} of "
                     f"{_i('judge_refutations_reviewed')} (disputed "
-                    f"{_i('judge_refutations_disputed')}) · settled through "
+                    f"{_i('judge_refutations_disputed')}, supported on other "
+                    f"lines {_i('judge_refutations_unanswered')}) · read again "
+                    f"with a cited body the lot lacked "
+                    f"{_i('judge_missing_cited_read')} → "
+                    f"{_i('judge_missing_cited_settled')} settled · read again "
+                    f"beside facts verified this turn "
+                    f"{_i('judge_settled_read')} → "
+                    f"{_i('judge_settled_settled')} settled · settled "
+                    f"through "
                     f"the subject's definitions {_i('judge_via_uses')}, through "
                     f"a cited caller {_i('judge_via_call')} · left "
                     f"indeterminate {_i('judge_open')}"
@@ -83448,7 +84264,12 @@ class Filter:
                 return
             _hard = int(_cov.get("hard", 0) or 0)
             _struct = int(_cov.get("structural", 0) or 0)
-            _settled = _hard + _struct
+            # A claim of the conclusion the code refuted is one the answer
+            # got wrong: not settled, as the pipeline's line counts it.
+            # Round 44 measured 28 of 35 with "1 refuted in the conclusion"
+            # and published 29 of 35 without it.
+            _ref = len(getattr(self, "_conclusion_refuted", None) or [])
+            _settled = max(0, _hard + _struct - _ref)
 
             # ── Step 2: name what did NOT reach code, in the reader's terms ──
             _open = []
@@ -83466,6 +84287,8 @@ class Filter:
                     f"{int(_cov.get('inference', 0))} inference(s) "
                     f"not counted — not a fact about the code"
                 )
+            if _ref:
+                _open.append(f"{_ref} refuted in the conclusion")
             # Same words as the pipeline's line (_serial_unestablished).
             if getattr(self, "_serial_unestablished", None):
                 _open.append("no cause established")
