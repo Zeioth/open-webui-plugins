@@ -26793,17 +26793,30 @@ _CALL_TARGET_RE = re.compile(
 )
 
 
-def _call_target(text: str) -> str:
+def _call_target(text: str, pattern: "re.Pattern[str]" = _CALL_TARGET_RE) -> str:
     """The call target a claim names — "calls X", "invokes X", "delegates to
     X", "passes … to X" — when X is code: in backticks, or code-shaped in
     prose (_PROSE_CODE_NAME_RE). "" when it names none: of the 11 quotes
     rounds 21-23 counted as not naming their claim's target, 8 were the
     target "that", "when", "B" or "Y"."""
-    for _m in _CALL_TARGET_RE.finditer(str(text or "")):
+    for _m in pattern.finditer(str(text or "")):
         _t = _m.group(2).rstrip(".")
         if _t and (_m.group(1) or _PROSE_CODE_NAME_RE.fullmatch(_t)):
             return _t
     return ""
+
+
+# "X uses S": a call of S, as far as where S is called goes (_claimed_callee).
+# Kept out of _CALL_TARGET_RE, whose claims read any body (_judge_once's
+# own-body rule): "uses" also says what a body holds, not only what it calls.
+_USES_TARGET_RE = re.compile(r"\buses\s+(`)?([A-Za-z_][\w.]*)")
+
+
+def _claimed_callee(text: str) -> str:
+    """The symbol a claim says something calls: its call target
+    (_call_target), or what it says is used ("_judge_once uses _quote_in"),
+    code-shaped either way. "" for none. Round 56's claim was the second."""
+    return _call_target(text) or _call_target(text, _USES_TARGET_RE)
 
 
 # A claim that denies something, or says it holds for one, for all or every
@@ -29388,10 +29401,18 @@ class AgenticEvidenceVerifier:
                 # listing's lines and on a module-level
                 # `result = _claim_terms(…)`, and demoted both times. Only a
                 # quoted line that calls the subject (_calls_symbol); either
-                # verdict, as the calls answer it either way.
+                # verdict, as the calls answer it either way. Said actively
+                # too — "X calls S", "X uses S" (_claimed_callee) is the same
+                # fact: round 56's "_judge_once uses _quote_in …", filed under
+                # _quote_in, was supported in arbitration on _judge_once's
+                # call of `_quote_in(` and demoted.
                 if (
                     _outside
-                    and _CLAIM_CALL_SHAPE_RE.search(claims[n - 1].text or "")
+                    and (
+                        _CLAIM_CALL_SHAPE_RE.search(claims[n - 1].text or "")
+                        or _claimed_callee(claims[n - 1].text).rsplit(".", 1)[-1]
+                        == str(by_index[n]).rsplit(".", 1)[-1]
+                    )
                     and all(_calls_symbol(_q, by_index[n]) for _q in _outside)
                 ):
                     _via_sites += 1
