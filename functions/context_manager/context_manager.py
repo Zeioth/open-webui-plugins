@@ -3854,6 +3854,14 @@ _PROBE_EXAMPLES_MAX = 4
 # At most this many lines of a complete project search are printed in a
 # search fact, each as the symbol holding it and its code (_hit_lines).
 _SEARCH_FACT_LINES_MAX = 16
+# Calls of a subject looked into for a term its body does not hold, and the
+# symbols reported holding it (AgenticEvidenceVerifier._callee_holding).
+_CALLEE_SCAN_MAX = 16
+_CALLEE_HOLDERS_MAX = 2
+# Calls of a subject looked into for a local that carries a term into it, and
+# the facts said (AgenticEvidenceVerifier._passed_through_local).
+_PASSED_LOCAL_SITES_MAX = 8
+_PASSED_LOCAL_FACTS_MAX = 2
 # Each line's code, cut to this many chars.
 _SEARCH_FACT_LINE_CHARS = 110
 
@@ -3948,6 +3956,27 @@ _EXAMPLE_MARK_RE = re.compile(
     re.I,
 )
 _LIST_GLUE_RE = re.compile(r"\s*,?\s*(?:(?:and|or)\s+)?")
+
+
+def _class_own_source(source: str) -> Optional[str]:
+    """The source a class holds as its own: its statements other than the
+    functions and classes defined in it, which are symbols of their own.
+    None when the source is not one class (a function, a constant, or text
+    that does not parse), so a caller keeps the whole of it.
+    """
+    try:
+        _src = textwrap.dedent(source)
+        _tree = ast.parse(_src)
+    except (SyntaxError, ValueError):
+        return None
+    if len(_tree.body) != 1 or not isinstance(_tree.body[0], ast.ClassDef):
+        return None
+    _lines = _src.split("\n")
+    return "\n".join(
+        textwrap.dedent("\n".join(_lines[_n.lineno - 1 : _n.end_lineno]))
+        for _n in _tree.body[0].body
+        if not isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
 
 
 def _code_words(source: str) -> Optional[Set[str]]:
@@ -26391,8 +26420,18 @@ class AgenticEvidenceLedger:
         no keyword or builtin) are all code of exactly one body read this
         turn (_code_words: no comment or docstring) — the most specific,
         a member over its class — that body is the subject, and it is cited.
-        A subject the claim writes, or whose own code holds those names,
-        stays. Never raises: the subject as given.
+        A subject the claim writes (bare, or as Owner.name), or whose own
+        code holds those names, stays, when the index holds it: one it does
+        not is itself such a name. A class holds the code of every method
+        it has, so a set of names spread over three of them is "code of
+        Filter alone" without being Filter's: round 60 moved three claims
+        about _note_cache_use, _log_turn_metrics and _OUTLET_TURN_METRICS
+        onto the whole class. A class competes with its own statements
+        only (_class_own_source). Round 59's "_from_elided / evidence_quotes_elided captures a
+        different case …" had the local _from_elided for its subject, as
+        written, and kept it: cited as an unknown symbol, nothing ran
+        against a true claim that _judge_once's code settles. Never raises:
+        the subject as given.
         """
         _s = claim.subject
         try:
@@ -26412,8 +26451,20 @@ class AgenticEvidenceLedger:
             if not _names:
                 return _s
             _sb = _s.rsplit(".", 1)[-1] if _s else ""
-            if _sb and re.search(
-                r"(?<![\w.])" + re.escape(_sb) + r"(?!\w)", claim.text or ""
+            # Written bare, or under its own owner (the last two parts): not
+            # as another receiver's member. Round 60's "LLMOrchestrator.
+            # _note_cache_use bumps judge_calls …" wrote its subject in full
+            # and was read as not writing it.
+            _written = [re.escape(_sb)] + (
+                [re.escape(".".join(_s.split(".")[-2:]))] if "." in _s else []
+            )
+            if (
+                _sb
+                and (_s in _all or _sb in _bare_known)
+                and re.search(
+                    r"(?<![\w.])(?:" + "|".join(_written) + r")(?!\w)",
+                    claim.text or "",
+                )
             ):
                 return _s
             _seen = sorted(getattr(self._f, "_bodies_seen_this_turn", None) or ())
@@ -26433,7 +26484,11 @@ class AgenticEvidenceLedger:
                     _src = ""
                 _key = (_q, hash(_src))
                 if _key not in _memo:
-                    _memo[_key] = _code_words(_src) if _src else None
+                    # A class by the code that is its own, not its methods'
+                    # (_class_own_source).
+                    _own_src = _class_own_source(_src) if _src else None
+                    _src_w = _own_src if _own_src is not None else _src
+                    _memo[_key] = _code_words(_src_w) if _src_w else None
                 _w = _memo[_key]
                 if _w and all(_n in _w for _n in _names):
                     _own.append(_q)
@@ -26445,8 +26500,8 @@ class AgenticEvidenceLedger:
             if len(_own) != 1:
                 return _s
             self._f._log_debug(
-                f"🤖 Ledger: subject '{_s or '(none)'}' is not one the claim "
-                f"writes; its names ({', '.join(_names[:3])}) are code of "
+                f"🤖 Ledger: subject '{_s or '(none)'}' is not a symbol the "
+                f"claim writes; its names ({', '.join(_names[:3])}) are code of "
                 f"'{_own[0]}' alone among the bodies read — subject moved"
             )
             if _own[0] not in claim.qids:
@@ -27426,6 +27481,249 @@ class AgenticEvidenceVerifier:
         # ── Step 3: the contract goes last, after all the evidence ──
         return "\n".join(parts) + "\n" + self._CONTRACT
 
+    def _passed_through_local(
+        self,
+        callee: str,
+        term: str,
+        rx: "re.Pattern[str]",
+        project_id: str,
+        broker: "AgenticToolBroker",
+        memo: Dict[str, str],
+    ) -> List[str]:
+        """Where a term the subject's body never holds reaches it through a
+        local its caller passes, one step back.
+
+        _search_facts looks for a call of the subject that writes the term
+        on its own line; a value assigned to a local first and passed by
+        name is not on that line. Round 61's "_cut_census_line derives its
+        split value from the accumulated buckets in
+        _f._cut_census_this_turn" was refuted on "occurs 0 time(s) in the
+        whole body": the caller had `_cc = getattr(self,
+        "_cut_census_this_turn", None) or {}` and then
+        `_cut_census_line(_cc)`.
+
+        For each caller (call_sites_of: the code index, no comment or
+        docstring), at most _PASSED_LOCAL_SITES_MAX: its calls of the
+        subject, read with ast in the caller's own code (not a function or
+        class nested in it), and each argument that is a bare name. The
+        nearest assignment of that name before the call is what carries it;
+        the term must be code of it (_code_words: its names and string
+        words, not a comment). The fact says the two lines and nothing
+        else: what the value is for is the judge's to read.
+
+        Args:
+            callee: The subject's bare name, as it is called.
+            term: A term the claims use and the body does not hold.
+            rx: The term's pattern, for a term that is not one word.
+            project_id: The project.
+            broker: The tool broker, for call sites and sources.
+            memo: Sources already read this search.
+
+        Returns:
+            Up to _PASSED_LOCAL_FACTS_MAX fact lines; [] on any doubt.
+            Never raises.
+        """
+        try:
+            _out: List[str] = []
+            _done: Set[str] = set()
+            _nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+            def _own(node: ast.AST):
+                yield node
+                for _ch in ast.iter_child_nodes(node):
+                    if not isinstance(_ch, _nested):
+                        yield from _own(_ch)
+
+            def _tail(func: ast.AST) -> str:
+                if isinstance(func, ast.Name):
+                    return func.id
+                if isinstance(func, ast.Attribute):
+                    return func.attr
+                return ""
+
+            for _h in (broker.call_sites_of(callee, project_id) or [])[
+                :_PASSED_LOCAL_SITES_MAX
+            ]:
+                _m = re.match(r"^.*?:\d+: \[in ([^\]]+)\]", str(_h))
+                if not _m or _m.group(1) in _done:
+                    continue
+                _q = _m.group(1)
+                _done.add(_q)
+                if _q not in memo:
+                    memo[_q] = broker.source_of(_q, project_id) or ""
+                _src = textwrap.dedent(memo[_q])
+                try:
+                    _tree = ast.parse(_src)
+                except (SyntaxError, ValueError):
+                    continue
+                if not _tree.body or not isinstance(
+                    _tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    continue
+                _fn = _tree.body[0]
+                _lines = _src.split("\n")
+                _nodes = [_n for _ch in _fn.body for _n in _own(_ch)]
+                _assigns = [
+                    _n for _n in _nodes if isinstance(_n, (ast.Assign, ast.AnnAssign))
+                ]
+                for _call in _nodes:
+                    if not isinstance(_call, ast.Call) or _tail(_call.func) != callee:
+                        continue
+                    _names = [
+                        _a.id for _a in _call.args if isinstance(_a, ast.Name)
+                    ] + [
+                        _k.value.id
+                        for _k in _call.keywords
+                        if isinstance(_k.value, ast.Name)
+                    ]
+                    for _name in dict.fromkeys(_names):
+                        _before = [
+                            _a
+                            for _a in _assigns
+                            if _a.lineno < _call.lineno
+                            and any(
+                                isinstance(_t, ast.Name) and _t.id == _name
+                                for _t in (
+                                    _a.targets
+                                    if isinstance(_a, ast.Assign)
+                                    else [_a.target]
+                                )
+                            )
+                        ]
+                        if not _before:
+                            continue
+                        _at = max(_before, key=lambda _a: _a.lineno)
+                        _seg = textwrap.dedent(
+                            "\n".join(_lines[_at.lineno - 1 : _at.end_lineno])
+                        )
+                        if re.fullmatch(r"\w+", term):
+                            _words = _code_words(_seg)
+                            if not _words or term not in _words:
+                                continue
+                        elif not rx.search(_seg):
+                            continue
+                        _flat = " ".join(_seg.split())[:140]
+                        _call_at = " ".join(
+                            _l.strip()
+                            for _l in _lines[_call.lineno - 1 : _call.end_lineno]
+                        )[:140]
+                        _out.append(
+                            f"«{term}» reaches {callee}( through `{_name}`, "
+                            f"assigned in {_q} before the call: `{_flat}` → "
+                            f"`{_call_at}`"
+                        )
+                        if len(_out) >= _PASSED_LOCAL_FACTS_MAX:
+                            return _out
+            return _out
+        except Exception:
+            return []
+
+    def _callee_holding(
+        self,
+        subject: str,
+        whole: str,
+        term: str,
+        project_id: str,
+        broker: "AgenticToolBroker",
+        memo: Dict[str, str],
+    ) -> List[str]:
+        """Where a term the subject's body never holds is, one call away.
+
+        Round 59's "_relation_in_graph resolves the caller's bare name via
+        get_qualified_names_for" and round 58's "rule_cycle returns a dict
+        with keys firm_asserted, weak_asserted, invalid" were both true of
+        a symbol the subject calls (_relation_edge_status, tally), and both
+        were shown only "occurs 0 time(s) in the whole body". The judge
+        read that as against them.
+
+        Looked into: the subject's own call edges (SymbolGraph, kind
+        "calls"), at most _CALLEE_SCAN_MAX, each resolved to one symbol —
+        the subject's class's own when the bare name has several, none when
+        it still has more than one, since which runs is type inference the
+        graph does not do (Edge). The call must be written in the subject's
+        code (_code_index), so its line can be cited, and the term must be
+        code of the callee (_code_words: no comment or docstring). Each fact
+        says where the term is and the line that calls it, nothing about
+        what the subject does: a claim that the subject itself does it, or
+        never calls it directly, is still the judge's to read.
+
+        Args:
+            subject: The claim's subject.
+            whole: The subject's whole source.
+            term: A name the claims use and the body does not hold.
+            project_id: The project.
+            broker: The tool broker, for sources.
+            memo: Callee sources already read this search.
+
+        Returns:
+            Up to _CALLEE_HOLDERS_MAX fact lines; [] on any doubt. Never
+            raises.
+        """
+        try:
+            _idx = self._f._symbol_index
+            _index = _code_index(textwrap.dedent(whole))
+            if _index is None:
+                return []
+            _lines = whole.split("\n")
+            _own_bare = subject.rsplit(".", 1)[-1]
+            _cls = subject.rsplit(".", 1)[0] + "." if "." in subject else ""
+            _rx = re.compile(r"(?<![\w])" + re.escape(term) + r"(?!\w)")
+            _out: List[str] = []
+            _dsts: List[str] = []
+            for _e in _idx.get_edges_out(subject, project_id) or []:
+                _d = str(getattr(_e, "dst", "") or "").rsplit(".", 1)[-1]
+                if getattr(_e, "type", "") == "calls" and _d and _d != _own_bare:
+                    if _d not in _dsts:
+                        _dsts.append(_d)
+            for _d in _dsts[:_CALLEE_SCAN_MAX]:
+                _at = _index["calls"].get(_d)
+                if not _at:
+                    continue
+                _qs = list(_idx.get_qualified_names_for(_d, project_id) or [])
+                if len(_qs) > 1 and _cls:
+                    _qs = [_q for _q in _qs if _q.startswith(_cls)]
+                if len(_qs) != 1 or _qs[0] == subject:
+                    continue
+                _q = _qs[0]
+                if _q not in memo:
+                    memo[_q] = broker.source_of(_q, project_id) or ""
+                _src = memo[_q]
+                _words = _code_words(_src) if _src else None
+                if not _words or term not in _words:
+                    continue
+                # Its lines, less comments and docstrings, which name it in
+                # prose.
+                _prose: Set[int] = set()
+                for _n in ast.walk(ast.parse(textwrap.dedent(_src))):
+                    if isinstance(_n, ast.Expr) and isinstance(
+                        getattr(_n, "value", None), ast.Constant
+                    ):
+                        _prose.update(
+                            range(_n.lineno, (_n.end_lineno or _n.lineno) + 1)
+                        )
+                _held = [
+                    _l.strip()[:140]
+                    for _i, _l in enumerate(_src.split("\n"), 1)
+                    if _i not in _prose
+                    and _rx.search(_l)
+                    and not _l.strip().startswith("#")
+                ][:3]
+                if not _held:
+                    continue
+                _first, _last = _at[0]
+                _call = " ".join(
+                    _l.strip() for _l in _lines[_first - 1 : min(_last, _first + 2)]
+                )[:140]
+                _out.append(
+                    f"«{term}» is in {_q}, which {subject} calls one step away "
+                    f"(`{_call}`): " + " | ".join(_held)
+                )
+                if len(_out) >= _CALLEE_HOLDERS_MAX:
+                    break
+            return _out
+        except Exception:
+            return []
+
     def _search_facts(
         self, subject: str, texts: List[str], whole: str, project_id: str
     ) -> str:
@@ -27482,6 +27780,7 @@ class AgenticEvidenceVerifier:
         body never holds is looked for where a call of the subject passes
         it, on the call's own line: that is where a generic method is told
         what to do.
+        Nor in what the subject calls, one step away (_callee_holding).
         Printed under the body, numbered with it, cited like its code.
         Never raises.
         """
@@ -27666,6 +27965,7 @@ class AgenticEvidenceVerifier:
                 return ""
             _lines_n = whole.count("\n") + 1
             _out: List[str] = ([_calls_fact] if _calls_fact else []) + _probes
+            _callee_src: Dict[str, str] = {}
             for _term, _denies, _value in _terms[:4]:
                 _ident = bool(re.fullmatch(r"\w+", _term))
                 _rx = re.compile(
@@ -27765,6 +28065,30 @@ class AgenticEvidenceVerifier:
                                 else (": in " + ", ".join(_pin[:8]) if _pin else "")
                             )
                         )
+                    else:
+                        # Through a local of the caller's, one step back:
+                        # round 61's "_cut_census_line derives its split value
+                        # from _f._cut_census_this_turn" was refuted on the
+                        # body's silence; the caller wrote `_cc = getattr(self,
+                        # "_cut_census_this_turn", None) or {}` the line before
+                        # `_cut_census_line(_cc)`.
+                        _out.extend(
+                            self._passed_through_local(
+                                _sb, _term, _rx, project_id, _broker, _callee_src
+                            )
+                        )
+                # Absent from the body, it may be in what the body calls:
+                # round 59's "_relation_in_graph resolves the bare name via
+                # get_qualified_names_for" was true one call away, in
+                # _relation_edge_status, and round 58's "rule_cycle returns a
+                # dict with firm_asserted, weak_asserted, invalid" in tally;
+                # both were shown only that the body never says it.
+                if not _k and _ident:
+                    _out.extend(
+                        self._callee_holding(
+                            subject, whole, _term, project_id, _broker, _callee_src
+                        )
+                    )
                 if not _denies:
                     continue
                 _g = _broker._grep(_rx.pattern, project_id, where=True)
@@ -30356,6 +30680,36 @@ class AgenticStaticVerifier:
         return self._select_checks(fixed + elicited, len(claims)) or None
 
     @staticmethod
+    def _check_anchors(claim: LedgerClaim) -> Tuple[Set[str], Set[str]]:
+        """
+        The symbols a check's src may be for its verdict to be about the claim.
+
+        What the claim cites, and its ledger subject, which is the symbol
+        the verdict is stamped onto. Round 58's "_quote_in and _code_keys
+        are called by exactly three methods: _judge_once, _arbitrate_disputes,
+        and judge_texts" cited the three callers under the subject
+        _quote_in; the model's called_by check from _quote_in was dropped
+        as foreign, and the claim, structural with no graph observation,
+        never reached the evidence pass either: nothing ran against it.
+
+        A claim citing nothing has no anchor at all, subject or not: the
+        harness showed such a claim reaching "confirmed" on a check about
+        unrelated symbols, when with no check it is correctly marked
+        unoperationalizable.
+
+        Args:
+            claim: The claim a check is attached to.
+
+        Returns:
+            (anchors, their bare names); both empty when the claim cites
+            nothing.
+        """
+        _anchors = {str(_q) for _q in (claim.qids or []) if _q}
+        if _anchors and claim.subject:
+            _anchors.add(str(claim.subject))
+        return _anchors, {_q.rsplit(".", 1)[-1] for _q in _anchors}
+
+    @staticmethod
     def _never_updated_check(n: int, claim: LedgerClaim) -> Optional[Dict[str, Any]]:
         """
         A never_updated check for a claim that a variable never changes, or None.
@@ -30399,10 +30753,10 @@ class AgenticStaticVerifier:
         rest of the sentence is what the evidence step reads the body for.
         Claims in the field are sentences, not bare facts; requiring the
         whole text to be the fact matched none of 88 in a run. An existence
-        claim must still be the whole text. The check's src must be a
-        symbol the claim cites, the same anchor the model's checks are
-        held to; a callee written through a receiver (self._f._x) is
-        taken by its name.
+        claim must still be the whole text. The check's src must be an
+        anchor of the claim (_check_anchors), the same one the model's
+        checks are held to; a callee written through a receiver
+        (self._f._x) is taken by its name.
 
         Returns:
             (checks, numbers of the claims left to the model), 1-based.
@@ -30412,8 +30766,7 @@ class AgenticStaticVerifier:
         open_ids: List[int] = []
         for n, claim in enumerate(claims, 1):
             text = (claim.text or "").strip()
-            cited = set(claim.qids or [])
-            bare = {q.rsplit(".", 1)[-1] for q in cited}
+            cited, bare = AgenticStaticVerifier._check_anchors(claim)
 
             def _anchored(name: str) -> bool:
                 return name in cited or name.rsplit(".", 1)[-1] in bare
@@ -30532,19 +30885,14 @@ class AgenticStaticVerifier:
                 continue
             # The check must anchor in the claim it is attached to. `src` is
             # the subject the verdict will be stamped onto, so a check whose
-            # src the claim never cites tests a different proposition and its
-            # verdict is not about this claim — most visibly for a claim that
-            # cites nothing at all, which a foreign check can carry all the
-            # way to "confirmed". Only src is constrained: a claim reading
-            # "A calls X, Y and Z" cites A alone, and each check's dst is
-            # legitimately a symbol the text names without citing.
-            _qids = set(claims[cid - 1].qids or [])
-            _bare = {q.rsplit(".", 1)[-1] for q in _qids}
-            # A claim citing nothing accepts no check: there is no anchor for
-            # a verdict to be about. Skipping the guard for that case left the
-            # worst one unguarded — the harness showed such a claim reaching
-            # "confirmed" on a check about unrelated symbols, when with no
-            # check at all it is correctly marked unoperationalizable.
+            # src is not one of the claim's anchors (_check_anchors) tests a
+            # different proposition and its verdict is not about this claim
+            # — most visibly for a claim that cites nothing at all, which a
+            # foreign check can carry all the way to "confirmed". Only src is
+            # constrained: a claim reading "A calls X, Y and Z" cites A alone,
+            # and each check's dst is legitimately a symbol the text names
+            # without citing.
+            _qids, _bare = self._check_anchors(claims[cid - 1])
             if not (src_n in _qids or src_n.rsplit(".", 1)[-1] in _bare):
                 _foreign.append((cid, src_n))
                 continue
